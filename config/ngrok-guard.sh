@@ -133,14 +133,33 @@ report() {
   esac
 }
 
-child='' sleeper=''
+child='' sleeper='' last_bg=''
+# tunnel_group: wait (at most about 5 s) until the supervisor is its own process group, i.e. setsid has run. Before
+# that a signal can only reach the shell forked for it, which can lose the signal while it turns into setsid: a stop
+# right after a start then waited for a supervisor that never got the TERM.
+tunnel_group() {
+  _tries=0
+  while [ "$_tries" -lt 50 ] && ! kill -0 "-$child" 2>/dev/null && kill -0 "$child" 2>/dev/null; do
+    _tries=$((_tries + 1))
+    sleep 0.1
+  done
+}
 start_tunnel() {
   # Its own session and process group: stopping it stops the agent and the log filter with it.
+  last_bg=${!:-}
+  child=forking
   setsid sh "$supervisor" &
   child=$!
+  tunnel_group
 }
 stop_tunnel() {
+  # A stop (TERM) between the fork above and child=$!: the supervisor is the newest background job if it was forked.
+  if [ "$child" = forking ]; then
+    child=''
+    [ "${!:-}" = "$last_bg" ] || child=$!
+  fi
   [ -n "$child" ] || return 0
+  tunnel_group # a stop can come (as TERM) while start_tunnel is still waiting
   kill -TERM "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null
   wait "$child" 2>/dev/null
   child=''

@@ -390,6 +390,24 @@ class NgrokGuard(unittest.TestCase):
                     self.assertEqual(len(guard.started()), 1)  # and not started again
                     self.assertTrue(guard.wait_for(lambda: not alive(agent), 10))
 
+    def test_a_stop_right_after_the_start_ends(self):
+        # The last round of a test run stops the tunnel right after starting it. Until setsid has made the supervisor
+        # its own process group, a TERM can only reach the shell forked for it, which can lose it; the guard waits for
+        # that group first. Without that, about half of these guards waited for the stand-in agent (1000 s).
+        for shell in self.shells:
+            with self.subTest(shell):
+                guards = [self.start(shell, f'quick-stop-{i}', self.listener(), WOOW_NGROK_GUARD_ROUNDS=1)
+                          for i in range(16)]
+                for guard in guards:
+                    try:
+                        code = guard.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        self.fail(f'the guard did not end after stopping the tunnel: {guard.output()}')
+                    self.assertEqual(code, 0, guard.output())
+                    out = guard.output()
+                    self.assertEqual(sum('starting the tunnel' in line for line in out), 1, out)
+                    self.assertEqual(out[-1], 'WOOW_MQTT_PUBLIC_URL=')
+
     def test_default_intervals(self):
         # Every 30 s while the tunnel runs (how long it can stay open after authentication is turned off), every
         # 60 s while it waits. `sleep` is replaced by a stand-in that records its argument and returns at once
@@ -408,8 +426,9 @@ class NgrokGuard(unittest.TestCase):
                                    WOOW_NGROK_RECHECK='', WOOW_NGROK_WAIT='', PATH=f'{stub}:/usr/bin:/bin')
                 self.assertEqual(guard.wait(), 0, guard.output())
                 recorded = (guard.root / 'sleeps').read_text(encoding='utf-8').split()
-                # 1: the probe's hold; 1000: the stand-in agent; the rest: the pauses between the two checks
-                self.assertEqual([s for s in recorded if s not in ('1', '1000')], [pause], recorded)
+                # Besides the pause between the two checks: 1, the probe's hold; 1000, the stand-in agent; 0.1, waiting
+                # for the tunnel's process group (only when it is not there yet).
+                self.assertEqual([s for s in recorded if s in ('30', '60', '300')], [pause], recorded)
 
     def test_without_an_authtoken_the_supervisor_says_so_unguarded(self):
         for shell in self.shells:
