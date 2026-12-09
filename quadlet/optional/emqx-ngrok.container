@@ -1,6 +1,8 @@
 # Optional ngrok TCP tunnel for raw MQTT (1883). Installed only while WOOW_EMQX_NGROK=1
 # (scripts/install.sh --with-ngrok). It publishes the broker to the internet, which is acceptable only
-# because anonymous access is off; install.sh stops this unit if the anonymous-MQTT smoke check fails.
+# while EMQX checks MQTT credentials: config/ngrok-guard.sh runs the tunnel (config/ngrok.sh) only while
+# the tcp:ngrok listener refuses a client without a username and one with made-up credentials, checked
+# before it starts and every 5 minutes; install.sh also stops this unit if a smoke check fails.
 # Public URL: scripts/ngrok-url.sh reads the latest WOOW_MQTT_PUBLIC_URL line.
 [Unit]
 Description=Woow EMQX ngrok TCP tunnel (optional)
@@ -21,7 +23,8 @@ Environment=NGROK_REMOTE_ADDR=@@EMQX_NGROK_REMOTE_ADDR@@
 Environment=WOOW_NGROK_UPSTREAM=127.0.0.1:1884
 Environment=WOOW_NGROK_PROXY_PROTOCOL=true
 PodmanArgs=--entrypoint=/bin/sh
-Exec=/opt/woow/ngrok.sh
+Exec=/opt/woow/ngrok-guard.sh
+Volume=%h/.config/emqx/ngrok-guard.sh:/opt/woow/ngrok-guard.sh:ro,Z
 Volume=%h/.config/emqx/ngrok.sh:/opt/woow/ngrok.sh:ro,Z
 Volume=%h/.config/emqx/ngrok-redact.awk:/opt/woow/ngrok-redact.awk:ro,Z
 NoNewPrivileges=true

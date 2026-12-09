@@ -86,7 +86,7 @@ python3 "$REPO/scripts/render-acl.py" --source "$REPO/config/acl.conf" \
   --ha-user "$(ql_env_get WOOW_EMQX_HA_DISCOVERY_USER '')"
 cp -p "$REPO/config/entrance.conf" "$WORK/out/config/entrance.conf"
 if [[ $with_ngrok == 1 ]]; then
-  cp -p "$REPO/config/ngrok.sh" "$REPO/config/ngrok-redact.awk" "$WORK/out/config/"
+  cp -p "$REPO/config/ngrok-guard.sh" "$REPO/config/ngrok.sh" "$REPO/config/ngrok-redact.awk" "$WORK/out/config/"
 fi
 ql_dryrun "$WORK/out" --verify --ref-dir "$HOME/.config/containers/systemd" \
   || ql_die "the rendered units failed the Quadlet dry-run; nothing was installed"
@@ -144,7 +144,7 @@ changed=$(ql_install_files "$WORK/out" "$APP" --prune)
 grep -qx 'config/base.hocon' <<<"$changed" && restart_main=1
 grep -qx 'config/acl.conf' <<<"$changed" && restart_main=1
 if grep -qx 'config/entrance.conf' <<<"$changed"; then ql_mark_changed "$APP" emqx-entrance.service; fi
-if grep -qE '^config/ngrok(-redact\.awk|\.sh)$' <<<"$changed"; then ql_mark_changed "$APP" emqx-ngrok.service; fi
+if grep -qE '^config/ngrok(-redact\.awk|-guard\.sh|\.sh)$' <<<"$changed"; then ql_mark_changed "$APP" emqx-ngrok.service; fi
 app_env_changed && restart_main=1
 if [[ $dry == 1 ]]; then
   ((restart_main)) && ql_info "[dry-run] would restart emqx.service (settings or secrets changed)"

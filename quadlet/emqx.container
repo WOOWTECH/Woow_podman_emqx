@@ -31,9 +31,14 @@ Environment="EMQX_LISTENERS__WS__ENTRANCE__WEBSOCKET__PROXY_ADDRESS_HEADER=\"x-f
 Environment="EMQX_LISTENERS__WS__ENTRANCE__WEBSOCKET__PROXY_PORT_HEADER=\"x-forwarded-port\""
 Environment="EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__PROXY_ADDRESS_HEADER=\"\""
 Environment="EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__PROXY_PORT_HEADER=\"\""
+# The listener the optional ngrok tunnel forwards to (loopback, PROXY protocol: EMQX sees each client's real
+# address). quick_deny_anonymous refuses a client without a username before authentication runs; the tunnel
+# container also checks that EMQX refuses made-up credentials before it opens (config/ngrok-guard.sh). These
+# Environment= lines beat the env file, so an EMQX_* line there cannot relax them.
 Environment=EMQX_LISTENERS__TCP__NGROK__ENABLE=true
 Environment="EMQX_LISTENERS__TCP__NGROK__BIND=\"127.0.0.1:1884\""
 Environment=EMQX_LISTENERS__TCP__NGROK__PROXY_PROTOCOL=true
+Environment=EMQX_LISTENERS__TCP__NGROK__ENABLE_AUTHN=quick_deny_anonymous
 # Non-secret EMQX_* overrides plus the WOOW_* installer knobs (EMQX ignores those). Required file.
 EnvironmentFile=%h/.config/emqx/emqx.env
 Secret=woow-emqx-dashboard-password,type=env,target=EMQX_DASHBOARD__DEFAULT_PASSWORD

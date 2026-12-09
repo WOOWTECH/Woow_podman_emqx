@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Hardening of the optional ngrok tunnel: it now opens only while EMQX requires valid MQTT credentials. The tunnel
+  listener refuses clients without a username (`enable_authn = quick_deny_anonymous`, set in `quadlet/emqx.container`
+  so the env file cannot relax it), and the tunnel container's new `config/ngrok-guard.sh` connects to that listener
+  once without a username and once with made-up credentials before the tunnel starts and every 5 minutes; the tunnel
+  runs only while both are refused, otherwise it is stopped, its address is retracted and the log says why. It opens
+  again by itself once authentication is set up in the Dashboard. `config/ngrok.sh` (shared with PaaS), the LAN
+  listeners and the topic rules are unchanged. `tests/test_ngrok_guard.py` runs the guard under dash and busybox.
 - `tests/smoke.sh` no longer fails A4 (Dashboard login with the generated password) and A5/A6/A10 (anonymous login refused,
   this package's MQTT user, other users' topics denied) after a Home Assistant import. The Cockpit's import restores Home
   Assistant's Dashboard accounts, authentication and ACL on purpose (as restoring a backup on Home Assistant OS does) and
