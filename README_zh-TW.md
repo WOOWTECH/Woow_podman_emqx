@@ -161,9 +161,10 @@ read -rs -p 'new dashboard password: ' p; printf '%s' "$p" | podman secret creat
 看得到客戶端真實 IP。經通道連入一定要驗證：
 
 - 專用監聽埠（`tcp:ngrok`）拒絕沒有帳號的用戶端（`enable_authn = quick_deny_anonymous`，寫在單元裡，env 檔無法放寬）。
-- 開通前與開通後每 5 分鐘，通道容器（`config/ngrok-guard.sh`）用「沒有帳號」與「隨機帳密」各試連一次專用監聽埠，
-  兩次都被拒絕才開通道；否則停止通道、撤回公開位址，並在日誌說明原因（例如在 Dashboard 停用了驗證器，或匯入的
-  Home Assistant 設定沒有驗證）。在 Dashboard 設好驗證後，一分鐘內自動開通，不必重新啟動。
+- 開通前與開通後每 30 秒，通道容器（`config/ngrok-guard.sh`）用「沒有帳號」與「隨機帳密」各試連一次專用監聽埠，
+  兩次都被 EMQX 以帳密檢查的結果拒絕（MQTT 回應代碼 4 或 5）才開通道；其他回應、沒有回應或回應太慢都算沒有確認。
+  此時在那次檢查就停止通道（所以例如在 Dashboard 停用了驗證器，或匯入的 Home Assistant 設定沒有驗證時，最多約
+  30 秒）、撤回公開位址，並在日誌說明原因。在 Dashboard 設好驗證後，約一分鐘內自動開通，不必重新啟動。
 - 區網的監聽埠與主題權限規則不受影響；只要 smoke 測試失敗，`install.sh` 也會停止通道。
 
 ```bash

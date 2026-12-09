@@ -2,7 +2,7 @@
 # (scripts/install.sh --with-ngrok). It publishes the broker to the internet, which is acceptable only
 # while EMQX checks MQTT credentials: config/ngrok-guard.sh runs the tunnel (config/ngrok.sh) only while
 # the tcp:ngrok listener refuses a client without a username and one with made-up credentials, checked
-# before it starts and every 5 minutes; install.sh also stops this unit if a smoke check fails.
+# before it starts and every 30 seconds; install.sh also stops this unit if a smoke check fails.
 # Public URL: scripts/ngrok-url.sh reads the latest WOOW_MQTT_PUBLIC_URL line.
 [Unit]
 Description=Woow EMQX ngrok TCP tunnel (optional)

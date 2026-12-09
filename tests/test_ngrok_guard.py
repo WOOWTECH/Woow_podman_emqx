@@ -4,7 +4,8 @@ valid credentials, checked before the tunnel starts and again while it runs.
 The guard runs under dash and under busybox (the shell and tools of the ngrok alpine image: nc, timeout, od, head,
 setsid) against a fake listener on 127.0.0.1 that reads the PROXY protocol header and one MQTT CONNECT and answers
 like EMQX in each state. config/ngrok.sh is replaced by a stand-in that only records that it ran: nothing reaches
-ngrok and no container is started.
+ngrok and no container is started. Only CONNACK 4 and 5 count as EMQX checking credentials; any other code, a broken
+answer, none or a late one keeps the tunnel closed.
 
     python3 -m unittest discover -s tests -p 'test_ngrok_guard.py' -v
 """
@@ -99,9 +100,21 @@ class Listener:
         if mode == 'silent':
             self.drain(sock)
             return
-        code = {'auth': 5 if username is None else 4, 'anonymous': 0,
-                'any-user': 5 if username is None else 0}[mode]
-        sock.sendall(bytes([0x20, 0x02, 0x00, code]))
+        if callable(mode):  # a policy: username -> CONNACK code, raw bytes, or ('late', seconds, code)
+            code = mode(username)
+        else:
+            code = {'auth': 5 if username is None else 4, 'anonymous': 0,
+                    'any-user': 5 if username is None else 0}[mode]
+        if isinstance(code, bytes):  # a broken answer, then the connection closes
+            sock.sendall(code)
+            return
+        if isinstance(code, tuple):  # the CONNACK comes after the probe has given up
+            time.sleep(code[1])
+            code = code[2]
+        try:
+            sock.sendall(bytes([0x20, 0x02, 0x00, code]))
+        except OSError:
+            return
         if code == 0:
             self.drain(sock)  # EMQX keeps an accepted client connected
 
@@ -303,6 +316,100 @@ class NgrokGuard(unittest.TestCase):
                 self.assertEqual(guard.wait(30), 0, guard.output())
                 self.assertEqual(guard.output()[-1], 'WOOW_MQTT_PUBLIC_URL=')
                 self.assertTrue(guard.wait_for(lambda: not alive(agent), 10))
+
+    def run_all(self, shell, cases, **settings):
+        """One guard per case (name -> listener policy), all at once, each with its own listener."""
+        runs = {}
+        for name, policy in cases.items():
+            listener = self.listener()
+            listener.mode = policy
+            runs[name] = (self.start(shell, name, listener, **settings), listener)
+        for name, (guard, _) in runs.items():
+            self.assertEqual(guard.wait(), 0, (name, guard.output()))
+        return runs
+
+    def test_only_codes_4_and_5_count_as_a_credential_check(self):
+        # 4 (bad username or password) and 5 (not authorized) are authentication verdicts. 0 lets the client in;
+        # 1 (protocol version), 2 (client id) and 3 (server unavailable) come from checks that do not run
+        # authentication, so they cannot show that EMQX checks credentials: the tunnel stays closed.
+        for shell in self.shells:
+            with self.subTest(shell):
+                cases = {}
+                for code in range(6):
+                    cases[f'anonymous-probe-{code}'] = lambda username, code=code: code if username is None else 4
+                    cases[f'credentials-probe-{code}'] = lambda username, code=code: 5 if username is None else code
+                runs = self.run_all(shell, cases, WOOW_NGROK_GUARD_ROUNDS=1)
+                for name, (guard, listener) in runs.items():
+                    code = int(name.rsplit('-', 1)[1])
+                    out = guard.output()
+                    # One round: the tunnel is stopped right after it starts, maybe before the stand-in logs, so
+                    # the guard's own line tells whether it started.
+                    opened = any('starting the tunnel' in line for line in out)
+                    self.assertEqual(opened, code in (4, 5), (name, out))
+                    if not opened:
+                        self.assertEqual(guard.started(), [], (name, out))
+                    probes = 1 if name.startswith('anonymous') and code not in (4, 5) else 2
+                    self.assertEqual(len(listener.connects), probes, name)
+                    if code == 0:
+                        reason = 'anonymous' if name.startswith('anonymous') else 'no-auth'
+                        self.assertTrue(any(f'without valid credentials ({reason})' in line for line in out), out)
+                    elif code not in (4, 5):
+                        self.assertTrue(any(f'refused the check with MQTT code {code},' in line for line in out), out)
+
+    def test_broken_or_late_answers_keep_the_tunnel_closed(self):
+        answers = {'closed': b'', 'half': b'\x20\x02', 'not-connack': b'\x30\x02\x00\x05',
+                   'wrong-length': b'\x20\x03\x00\x05', 'session-present': b'\x20\x02\x01\x05',
+                   'code-135': 135, 'late': ('late', 5, 5)}  # WOOW_NGROK_PROBE_TIMEOUT is 3 s here
+        for shell in self.shells:
+            with self.subTest(shell):
+                cases = {}
+                for label, answer in answers.items():
+                    cases[f'anonymous-{label}'] = lambda username, answer=answer: answer if username is None else 4
+                    cases[f'credentials-{label}'] = lambda username, answer=answer: 5 if username is None else answer
+                runs = self.run_all(shell, cases, WOOW_NGROK_GUARD_ROUNDS=1)
+                for name, (guard, _) in runs.items():
+                    out = guard.output()
+                    self.assertEqual(guard.started(), [], (name, out))
+                    self.assertFalse([line for line in out if 'starting the tunnel' in line], (name, out))
+                    self.assertTrue(any(line.startswith('ngrok guard: ') for line in out), (name, out))
+
+    def test_the_tunnel_stops_when_the_answer_is_no_longer_a_credential_check(self):
+        for shell in self.shells:
+            for index, later in enumerate((3, ('late', 5, 4))):
+                with self.subTest(shell=shell, later=later):
+                    listener = self.listener()
+                    guard = self.start(shell, f'switch-{index}', listener, WOOW_NGROK_GUARD_ROUNDS=4)
+                    self.assertTrue(guard.wait_for(lambda: guard.started() and guard.agents()), guard.output())
+                    agent = guard.agents()[0]
+                    listener.mode = lambda username, later=later: later
+                    self.assertEqual(guard.wait(), 0, guard.output())
+                    out = guard.output()
+                    stop = next(i for i, line in enumerate(out) if 'stopping the tunnel' in line)
+                    self.assertIn('(refused-3)' if later == 3 else '(unreachable)', out[stop])
+                    self.assertEqual(out[stop + 1], 'WOOW_MQTT_PUBLIC_URL=')  # the address is retracted
+                    self.assertEqual(len(guard.started()), 1)  # and not started again
+                    self.assertTrue(guard.wait_for(lambda: not alive(agent), 10))
+
+    def test_default_intervals(self):
+        # Every 30 s while the tunnel runs (how long it can stay open after authentication is turned off), every
+        # 60 s while it waits. `sleep` is replaced by a stand-in that records its argument and returns at once
+        # (dash only: busybox runs its own sleep).
+        if 'dash' not in self.shells:
+            self.skipTest('needs dash')
+        for mode, pause in (('auth', '30'), ('anonymous', '60')):
+            with self.subTest(mode=mode):
+                stub = Path(self.temp.name) / f'sleep-{mode}'
+                stub.mkdir()
+                (stub / 'sleep').write_text('#!/bin/sh\necho "$1" >>"$GUARD_TEST_DIR/sleeps"\n', encoding='utf-8')
+                (stub / 'sleep').chmod(0o755)
+                listener = self.listener()
+                listener.mode = mode
+                guard = self.start('dash', f'intervals-{mode}', listener, WOOW_NGROK_GUARD_ROUNDS=2,
+                                   WOOW_NGROK_RECHECK='', WOOW_NGROK_WAIT='', PATH=f'{stub}:/usr/bin:/bin')
+                self.assertEqual(guard.wait(), 0, guard.output())
+                recorded = (guard.root / 'sleeps').read_text(encoding='utf-8').split()
+                # 1: the probe's hold; 1000: the stand-in agent; the rest: the pauses between the two checks
+                self.assertEqual([s for s in recorded if s not in ('1', '1000')], [pause], recorded)
 
     def test_without_an_authtoken_the_supervisor_says_so_unguarded(self):
         for shell in self.shells:

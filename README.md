@@ -174,11 +174,13 @@ listener, so EMQX can see the client's real address. Clients that come in throug
 
 - The tunnel listener (`tcp:ngrok`) refuses clients without a username (`enable_authn = quick_deny_anonymous`,
   set in the unit, so the env file cannot relax it).
-- Before the tunnel opens, and every 5 minutes while it runs, the tunnel container (`config/ngrok-guard.sh`)
+- Before the tunnel opens, and every 30 seconds while it runs, the tunnel container (`config/ngrok-guard.sh`)
   connects to that listener once without a username and once with made-up credentials. The tunnel runs only
-  while both are refused; otherwise it is stopped, its address is retracted, and the log says why (for example,
-  the authenticator was disabled in the Dashboard, or an imported Home Assistant configuration has none). It
-  opens by itself within a minute once authentication is set up again; no restart is needed.
+  while EMQX refuses both as a credential check (MQTT return code 4 or 5); any other answer, no answer or a late
+  one counts as not checked. Then the tunnel is stopped at that check (so at most about 30 seconds after, for
+  example, the authenticator was disabled in the Dashboard or an imported Home Assistant configuration has none),
+  its address is retracted, and the log says why. It opens by itself within about a minute once authentication
+  is set up again; no restart is needed.
 - The LAN listeners and the topic rules are unchanged, and `install.sh` still stops the tunnel whenever the
   smoke test fails.
 
