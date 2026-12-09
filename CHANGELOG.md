@@ -13,6 +13,7 @@
   `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken (podman secret), the reserved ngrok
   address and log level, plus advanced custom `EMQX_*` variables, publish address and ports. `install.sh` records the
   checkout in `~/.config/emqx/package-dir`.
+- Settings engine 2.0.2 (byte-identical to Woow_cockpit `app-settings/`, SHA-256 pinned by the tests): numbers beyond 2^53 are refused instead of failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is written, and a later failure says exactly what was stored (`partial`), which 重新套用 then applies; 重新套用 asks the run's confirmations again (`{"confirm": true}`). The tests' fake podman answers a missing secret with podman's own "no such secret" message.
 - The ngrok authtoken secret is a labelled placeholder (`io.woowtech.placeholder=true`) until a real one is set, and
   only a real one reaches the tunnel container (it waits with `ngrok authtoken is not set` otherwise). A non-interactive
   `--with-ngrok` without `NGROK_AUTHTOKEN` now installs the waiting tunnel instead of stopping; a replaced authtoken
