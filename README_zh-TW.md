@@ -102,11 +102,33 @@ scripts/install.sh --set WOOW_EMQX_PORT_MQTT=21883 --set WOOW_EMQX_PORT_DASHBOAR
 | `WOOW_EMQX_PORT_WS` / `_WSS` | `8083` / `8084` | MQTT over WebSocket / 加密 WebSocket |
 | `WOOW_EMQX_PORT_DASHBOARD` | `18083` | Dashboard 與 REST API |
 | `WOOW_EMQX_MQTT_USER` | `woow` | 首次啟動時匯入的 MQTT 使用者 |
-| `WOOW_EMQX_NGROK` | `0` | `1` 表示執行 ngrok 通道（由 `--with-ngrok` 設定） |
+| `WOOW_EMQX_NGROK` | `0` | `1` 表示執行 ngrok 通道（由 `--with-ngrok` 或設定頁設定） |
 | `WOOW_EMQX_NGROK_REMOTE_ADDR` | 空 | 保留的 ngrok TCP 位址，例如 `1.tcp.ngrok.io:12345` |
 | `EMQX_*` | | 任何 EMQX 設定，原樣傳給 broker（`EMQX_LOG__CONSOLE__LEVEL=info` 等） |
 
 env 檔不可存放憑證。`install.sh` 會拒絕結尾為 `PASSWORD`、`SECRET`、`TOKEN` 或 `_KEY` 且有值的鍵。
+
+### Cockpit 設定頁
+
+Cockpit 的「工具 → 應用軟體 → EMQX → 設定」改的是同一份 env 檔與 podman secret：頁面執行本套件的
+`scripts/settings.py`（欄位清單在 `config/settings.json`，引擎 `scripts/lib/woow_app_settings.py` 與 Woow_cockpit 的
+正本逐位元相同）。`install.sh` 每次執行都把這個目錄寫進 `~/.config/emqx/package-dir`，Cockpit 靠它找到套件。
+項目與 Home Assistant 外掛、PaaS 的 EMQX 設定對齊：
+
+| 設定 | env 鍵／secret | 生效方式 |
+|---|---|---|
+| 對外開放 MQTT（ngrok） | `WOOW_EMQX_NGROK` | 重新執行 `install.sh`，安裝或移除通道 |
+| ngrok Authtoken | secret `woow-emqx-ngrok-authtoken` | 重新執行 `install.sh`，並重新啟動通道 |
+| ngrok 保留位址（選填） | `WOOW_EMQX_NGROK_REMOTE_ADDR` | 重新執行 `install.sh` |
+| 記錄等級 | `EMQX_LOG__CONSOLE__LEVEL` | 重新啟動 `emqx.service` |
+| 進階：自訂環境變數 | env 檔最後的受管理區塊（`EMQX_*`） | 重新啟動 `emqx.service` |
+| 進階：發布位址、五個連接埠 | `WOOW_EMQX_BIND`、`WOOW_EMQX_PORT_*` | 重新執行 `install.sh` |
+
+設定在背景套用（`systemd-run --user`），只重新啟動正在執行的服務；停止中的 EMQX 不會被啟動，下次啟動時才讀到新值。
+頁面直接改了 broker 讀的 `EMQX_*` 值，所以下一次執行 `install.sh` 時它會再重新啟動 broker 一次（它比對 env 檔的雜湊）。
+自訂環境變數不能設定套件管理的變數（`WOOW_*`、本單元自己設定的 `EMQX_NODE__*`、`EMQX_DASHBOARD__*`、入口與 ngrok
+專用監聽埠 `EMQX_LISTENERS__TCP__NGROK__*`）、帳號驗證與授權（`EMQX_AUTHENTICATION*`、`EMQX_AUTHORIZATION*`，請在
+Dashboard 設定），也不能設定結尾為 `PASSWORD`、`PASSWD`、`SECRET`、`TOKEN`、`_KEY` 的名稱；值不能以引號開頭。
 
 ### Secrets
 
@@ -116,7 +138,7 @@ env 檔不可存放憑證。`install.sh` 會拒絕結尾為 `PASSWORD`、`SECRET
 | `woow-emqx-node-cookie` | Erlang 節點身分 | 環境變數 `EMQX_NODE__COOKIE`；還原時應與資料卷一起保留。 |
 | `woow-emqx-mqtt-password` | MQTT 使用者 `WOOW_EMQX_MQTT_USER` | 不掛載，是下方匯入檔的來源。 |
 | `woow-emqx-mqtt-bootstrap` | 匯入 MQTT 使用者 | `emqx` 使用者可讀的 0400 檔。認證器啟動時匯入，絕不覆蓋已存在的使用者。 |
-| `woow-emqx-ngrok-authtoken` | ngrok | 通道容器的環境變數 `NGROK_AUTHTOKEN`，只在 `--with-ngrok` 時建立 |
+| `woow-emqx-ngrok-authtoken` | ngrok | 通道容器的環境變數 `NGROK_AUTHTOKEN`，只在設定了真正的 authtoken 時才交給它。沒有設定時是隨機的佔位值（標籤 `io.woowtech.placeholder=true`）：設定頁顯示「未設定」，備份不會帶它，通道停著等待。 |
 
 在私人終端機讀取其值：
 
@@ -168,6 +190,10 @@ scripts/install.sh --without-ngrok                             # 再次移除通
 
 需要固定位址時，先在 ngrok dashboard 保留一個，再設定 `WOOW_EMQX_NGROK_REMOTE_ADDR`。WebSocket（8083）
 不經通道，請改用 Cloudflare tunnel。
+
+也可以在 Cockpit 設定頁開啟「對外開放 MQTT（ngrok）」並填入 ngrok Authtoken。通道開啟但還沒有 authtoken 時（例如在
+非互動環境執行 `--with-ngrok` 又沒有 `NGROK_AUTHTOKEN`），通道容器會停著，日誌顯示 `ngrok authtoken is not set`；
+在設定頁填入 authtoken（或帶 `NGROK_AUTHTOKEN` 再執行一次 `install.sh`）後就會開通。
 
 ## 升級
 
@@ -292,17 +318,19 @@ config/base.hocon        認證器預設值，安裝到 ~/.config/emqx/base.hoco
 scripts/                 install、upgrade、uninstall、backup、restore、ngrok-url、migrate-legacy
 scripts/legacy-common.sh rename 與 capture 回復輔助函式，以及 volume 沿用驗證
 scripts/render-args.sh   由 env 檔計算的值（install.sh 與 tests/dryrun.sh 共用）
-scripts/lib/             內嵌的 quadlet-lib（請勿修改；CI 會檢查其雜湊）
+scripts/lib/             內嵌的 quadlet-lib（請勿修改；CI 會檢查其雜湊）與設定頁引擎 woow_app_settings.py
+scripts/settings.py      Cockpit 設定頁的入口（執行 scripts/lib/woow_app_settings.py）；欄位清單在 config/settings.json
 tests/dryrun.sh          產生單元 + Quadlet 4.9.3 dry-run + systemd-analyze verify（CI 與本機）
 tests/smoke.sh           在主機上的安裝後檢查
 tests/lint-repo.sh       憑證掃描、compose 移除、README 與 EMQX 不變條件（CI）
 tests/rollback-model.sh  以 tests/shims 驗證回復模型與沿用驗證（CI）
 tests/shims/             podman 與 systemctl 測試替身；不會建立任何容器
+tests/test_app_settings.py  設定頁合約：清單、引擎版本、get／apply 與 install.sh 用到的函式（替身，CI）
 docs/migration-rehearsal-toypark1234.md   遷移端對端預演的實際輸出
 ```
 
 開發檢查（全為靜態，不啟動容器）：`bash tests/dryrun.sh`、`shellcheck -x scripts/*.sh tests/*.sh`、
-`tests/lint-repo.sh`、`tests/rollback-model.sh`。
+`tests/lint-repo.sh`、`tests/rollback-model.sh`、`python3 -m unittest discover -s tests -p 'test_*.py'`。
 
 ## 疑難排解
 

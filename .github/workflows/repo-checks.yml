@@ -19,5 +19,10 @@ jobs:
       - name: Credentials, compose removal (D1), READMEs, EMQX invariants
         run: tests/lint-repo.sh
 
+      # The settings page contract: config/settings.json, the vendored engine scripts/lib/woow_app_settings.py
+      # and its stub, get/apply through shims, and the shell helpers install.sh uses for it.
+      - name: Settings page (scripts/settings.py)
+        run: python3 -m unittest discover -s tests -p 'test_app_settings.py' -v
+
       - name: HA discovery ACL isolation
         run: python3 -m unittest discover -s tests -p test_render_acl.py -v

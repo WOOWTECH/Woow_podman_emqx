@@ -7,7 +7,8 @@
 #   --set KEY=VALUE    store a per-host setting in ~/.config/emqx/emqx.env first (repeatable), e.g.
 #                      --set WOOW_EMQX_PORT_MQTT=21883. Only keys of config/emqx.env.example.
 #   --with-ngrok       also run the ngrok TCP tunnel for 1883 (remembered as WOOW_EMQX_NGROK=1). The
-#                      authtoken comes from $NGROK_AUTHTOKEN, or a hidden prompt on the first run.
+#                      authtoken comes from $NGROK_AUTHTOKEN, the settings page, or a hidden prompt
+#                      on a terminal; without one the tunnel waits ("ngrok authtoken is not set").
 #   --without-ngrok    stop and remove the ngrok tunnel (WOOW_EMQX_NGROK=0)
 #   --accept-defaults  on the first run, continue with the example settings instead of stopping
 #   --no-start         install the files and daemon-reload only
@@ -61,9 +62,27 @@ with_ngrok=$(ql_env_get WOOW_EMQX_NGROK 0)
 ql_assert_match WOOW_EMQX_NGROK "$with_ngrok" '0|1'
 mqtt_user=$(ql_env_get WOOW_EMQX_MQTT_USER)
 ql_assert_match WOOW_EMQX_MQTT_USER "$mqtt_user" '[A-Za-z0-9][A-Za-z0-9_.-]{0,63}'
+# The Cockpit's settings page runs scripts/settings.py of the checkout named here.
+app_record_package_dir
 
 # ---- 3. legacy guards -------------------------------------------------------------------------
 app_guard_containers
+
+# The optional ngrok authtoken. Only a real one reaches the tunnel container: while the secret is missing
+# or the placeholder the settings page shows as "not set", the unit gets no Secret= line and ngrok.sh
+# waits with "ngrok authtoken is not set" (render-args.sh). Read here, stored with the other secrets.
+# shellcheck disable=SC2034 # read by render_args (scripts/render-args.sh)
+EMQX_NGROK_AUTH=absent
+if [[ -n ${NGROK_AUTHTOKEN:-} ]] || app_secret_is_set woow-emqx-ngrok-authtoken; then
+  EMQX_NGROK_AUTH=set
+elif [[ $with_ngrok == 1 && $dry == 0 && -t 0 ]]; then
+  read -r -s -p "ngrok authtoken (input hidden; empty = enter it later on the settings page): " NGROK_AUTHTOKEN
+  echo >&2
+  [[ -z $NGROK_AUTHTOKEN ]] || EMQX_NGROK_AUTH=set
+fi
+if [[ $with_ngrok == 1 && $EMQX_NGROK_AUTH == absent ]]; then
+  ql_warn "ngrok is on but has no authtoken: the tunnel waits until one is set (on the settings page, or with NGROK_AUTHTOKEN in the environment of $0)"
+fi
 
 # ---- 4. stage the selected sources, render, validate -------------------------------------------
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/$APP-install.XXXXXX")
@@ -116,27 +135,17 @@ else
   unset EMQX_BOOTSTRAP_CSV
   [[ $QL_SECRET_CHANGED == 0 ]] || restart_main=1
 fi
-if [[ $with_ngrok == 1 ]]; then
-  if podman secret exists woow-emqx-ngrok-authtoken; then
-    if [[ -n ${NGROK_AUTHTOKEN:-} ]]; then
-      QL_SECRET_CHANGED=0
-      ql_secret_ensure woow-emqx-ngrok-authtoken env:NGROK_AUTHTOKEN --update
-      [[ $QL_SECRET_CHANGED == 0 ]] || ql_mark_changed "$APP" emqx-ngrok.service
-    else
-      ql_info "secret woow-emqx-ngrok-authtoken exists (kept)"
-    fi
-  elif [[ $dry == 1 ]]; then
-    ql_info "[dry-run] would create secret woow-emqx-ngrok-authtoken"
-  else
-    if [[ -z ${NGROK_AUTHTOKEN:-} ]]; then
-      [[ -t 0 ]] || ql_die "--with-ngrok needs NGROK_AUTHTOKEN in the environment (or an interactive terminal)"
-      read -r -s -p "ngrok authtoken (input hidden): " NGROK_AUTHTOKEN
-      echo >&2
-    fi
-    ql_secret_ensure woow-emqx-ngrok-authtoken env:NGROK_AUTHTOKEN
-  fi
+if [[ -n ${NGROK_AUTHTOKEN:-} ]]; then
+  ql_secret_ensure woow-emqx-ngrok-authtoken env:NGROK_AUTHTOKEN --update
 fi
 unset NGROK_AUTHTOKEN
+# Missing: a placeholder, which the settings page shows as "not set" and replaces in place.
+app_secret_placeholder woow-emqx-ngrok-authtoken
+# The settings page replaces the token itself (podman secret create --replace) and then runs this script:
+# the tunnel reads the token when its container starts, so restart it when the secret changed.
+if app_secret_changed woow-emqx-ngrok-authtoken && [[ $with_ngrok == 1 && $dry == 0 ]]; then
+  ql_mark_changed "$APP" emqx-ngrok.service
+fi
 
 # ---- 6. install changed files, then start / restart only what changed -------------------------
 changed=$(ql_install_files "$WORK/out" "$APP" --prune)

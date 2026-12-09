@@ -8,6 +8,15 @@
   leaves the marker `woow-ha-import.json` in the data volume; with the marker those checks print WARN, everything else
   (units, health, ports, entrance, A7-A9) still counts. Without it every `scripts/upgrade.sh` after an import failed the
   smoke test and rolled the upgrade back. `tests/smoke-a4.sh` covers it.
+- Cockpit settings page (protocol v2, aligned with the Home Assistant add-on and PaaS): `config/settings.json`, the
+  shared engine `scripts/lib/woow_app_settings.py` 2.0.1 (byte-identical to Woow_cockpit `app-settings/`) and its stub
+  `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken (podman secret), the reserved ngrok
+  address and log level, plus advanced custom `EMQX_*` variables, publish address and ports. `install.sh` records the
+  checkout in `~/.config/emqx/package-dir`.
+- The ngrok authtoken secret is a labelled placeholder (`io.woowtech.placeholder=true`) until a real one is set, and
+  only a real one reaches the tunnel container (it waits with `ngrok authtoken is not set` otherwise). A non-interactive
+  `--with-ngrok` without `NGROK_AUTHTOKEN` now installs the waiting tunnel instead of stopping; a replaced authtoken
+  restarts the tunnel at the next `install.sh` run; backups leave the placeholder out.
 
 ## 7.0.0 — 2026-11-11 (BREAKING: MQTT topic authorization)
 

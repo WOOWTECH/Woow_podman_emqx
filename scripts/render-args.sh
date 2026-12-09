@@ -21,6 +21,15 @@ render_args() {
     seen[$port]=$name
     RENDER_ARGS+=("EMQX_PUBLISH_$name=$prefix$port")
   done
+  # The ngrok container gets the authtoken only when a real one is set. scripts/install.sh sets
+  # EMQX_NGROK_AUTH=absent while the woow-emqx-ngrok-authtoken secret is missing or is the placeholder the
+  # settings page shows as "not set": the unit then has no Secret= line and ngrok.sh waits with "ngrok
+  # authtoken is not set". Unset (tests/dryrun.sh) renders the Secret= line.
+  if [[ ${EMQX_NGROK_AUTH:-set} == absent ]]; then
+    RENDER_ARGS+=("EMQX_NGROK_SECRET_LINE=# no authtoken set: ngrok.sh waits")
+  else
+    RENDER_ARGS+=("EMQX_NGROK_SECRET_LINE=Secret=woow-emqx-ngrok-authtoken,type=env,target=NGROK_AUTHTOKEN")
+  fi
   addr=$(ql_env_get WOOW_EMQX_NGROK_REMOTE_ADDR '')
   if [[ -n $addr ]]; then
     ql_assert_match WOOW_EMQX_NGROK_REMOTE_ADDR "$addr" '[A-Za-z0-9.-]+:[0-9]{1,5}'

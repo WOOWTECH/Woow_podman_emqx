@@ -1,0 +1,174 @@
+{
+  "schema": 2,
+  "app": "emqx",
+  "title": "EMQX",
+  "env_file": ".config/emqx/emqx.env",
+  "version": [
+    {"changelog": "CHANGELOG.md"},
+    {"image_tag": "quadlet/emqx.container"},
+    {"git": "describe"}
+  ],
+  "docs": {
+    "guide": "README_zh-TW.md",
+    "changelog": "CHANGELOG.md",
+    "homepage": "https://github.com/WOOWTECH/Woow_podman_emqx"
+  },
+  "units": ["emqx.service"],
+  "install": {"argv": ["scripts/install.sh"]},
+  "fields": [
+    {
+      "key": "ngrok_enabled",
+      "label": "對外開放 MQTT（ngrok）",
+      "description": "透過你自己的 ngrok 帳號，把原生 MQTT 開成網際網路上的公開 TCP 位址（明文、沒有 TLS）。通道接到只聽本機的專用監聽埠（PROXY protocol，EMQX 看得到每個用戶端的真實來源位址），區網的 MQTT 連接埠不受影響；經 ngrok 連入的用戶端一樣要用 MQTT 帳密登入。需要先填 ngrok Authtoken，沒填時通道會停著等待。公開位址會印在 emqx-ngrok 的日誌（scripts/ngrok-url.sh 可讀出）。8083（MQTT over WebSocket）不經 ngrok，請改用 Cloudflare Tunnel。儲存後會重新執行安裝程式，安裝或移除通道。",
+      "type": "boolean",
+      "true_value": "1",
+      "false_value": "0",
+      "default": false,
+      "apply": "install",
+      "env": "WOOW_EMQX_NGROK"
+    },
+    {
+      "key": "ngrok_authtoken",
+      "label": "ngrok Authtoken",
+      "description": "你的 ngrok 帳號 authtoken（ngrok 後台的 Your Authtoken），開啟通道時必填。存成 podman secret（woow-emqx-ngrok-authtoken），只交給 ngrok 通道容器；不會顯示，留空表示不變更。清除後通道會停著，日誌顯示「ngrok authtoken is not set」。儲存後會重新執行安裝程式並重新啟動通道。",
+      "type": "password",
+      "minlength": 8,
+      "maxlength": 512,
+      "pattern": "[A-Za-z0-9_.-]+",
+      "clearable": true,
+      "storage": {"kind": "podman_secret", "name": "woow-emqx-ngrok-authtoken"},
+      "apply": "install"
+    },
+    {
+      "key": "ngrok_remote_addr",
+      "label": "ngrok 保留位址（選填）",
+      "description": "（選填）ngrok 帳號保留的固定 TCP 位址（主機:埠），例如 1.tcp.ngrok.io:12345，用於取得穩定的公開端點。留空則由 ngrok 自動指派臨時位址，每次重新啟動都可能改變。儲存後會重新執行安裝程式。",
+      "type": "text",
+      "maxlength": 259,
+      "pattern": "[A-Za-z0-9.-]+:[0-9]{1,5}",
+      "placeholder": "例如 1.tcp.ngrok.io:12345",
+      "default": "",
+      "apply": "install",
+      "env": "WOOW_EMQX_NGROK_REMOTE_ADDR"
+    },
+    {
+      "key": "log_level",
+      "label": "記錄等級",
+      "description": "EMQX 寫到日誌（journalctl --user -u emqx.service）的記錄等級：debug（除錯）、info（一般資訊）、notice（注意）、warning（警告，預設）、error（僅錯誤）。儲存後會重新啟動 EMQX，MQTT 用戶端會斷線後自動重連。",
+      "type": "select",
+      "options": [
+        {"value": "debug", "label": "debug（除錯）"},
+        {"value": "info", "label": "info（一般資訊）"},
+        {"value": "notice", "label": "notice（注意）"},
+        {"value": "warning", "label": "warning（警告）"},
+        {"value": "error", "label": "error（僅錯誤）"}
+      ],
+      "default": "warning",
+      "required": true,
+      "apply": "runtime",
+      "env": "EMQX_LOG__CONSOLE__LEVEL",
+      "restart": ["emqx.service"]
+    },
+    {
+      "key": "env_vars",
+      "label": "自訂環境變數",
+      "description": "用於進階設定的 EMQX 環境變數（KEY=VALUE），只有 EMQX_ 開頭的會被 EMQX 讀取，兩個底線代表下一層設定，例如 EMQX_MQTT__MAX_PACKET_SIZE=2MB（值不能以引號開頭；需要加引號的設定請改在 Dashboard 設定）。請參閱 https://docs.emqx.com/en/emqx/v5.8/configuration/configuration.html 。MQTT 帳號驗證與授權請在 Dashboard 設定；密碼、金鑰類的變數、ngrok 專用監聽埠與套件管理的變數不能在這裡設定。儲存後會重新啟動 EMQX。",
+      "type": "env_list",
+      "group": "advanced",
+      "max_items": 64,
+      "allow_chars": " \"'\\$`%",
+      "deny": [
+        "WOOW_*", "NGROK_*",
+        "*PASSWORD", "*PASSWD", "*SECRET", "*TOKEN", "*_KEY",
+        "EMQX_AUTHENTICATION*", "EMQX_AUTHORIZATION*",
+        "EMQX_NODE__*", "EMQX_DASHBOARD__*", "EMQX_LISTENERS__TCP__NGROK__*", "EMQX_LISTENERS__WS__ENTRANCE__*",
+        "EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__PROXY_*"
+      ],
+      "apply": "runtime",
+      "restart": ["emqx.service"]
+    },
+    {
+      "key": "bind",
+      "label": "發布位址",
+      "description": "各連接埠發布在哪個位址：127.0.0.1（只有這台主機，預設）、這台主機的某個 IPv4 位址（例如區網位址），或 all（所有位址，含 IPv6）。開到區網之所以安全，是因為 MQTT 一律要帳密；Dashboard 也會一起開放。儲存後會重新執行安裝程式並重新啟動 EMQX。",
+      "type": "text",
+      "group": "advanced",
+      "maxlength": 15,
+      "pattern": "all|[0-9]{1,3}(\\.[0-9]{1,3}){3}",
+      "default": "127.0.0.1",
+      "required": true,
+      "apply": "install",
+      "env": "WOOW_EMQX_BIND"
+    },
+    {
+      "key": "port_mqtt",
+      "label": "MQTT 連接埠",
+      "description": "MQTT over TCP 在主機上的連接埠（預設 1883）。五個連接埠不能重複，安裝程式會拒絕重複的設定。儲存後會重新執行安裝程式並重新啟動 EMQX。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 1,
+      "max": 65535,
+      "default": 1883,
+      "required": true,
+      "apply": "install",
+      "env": "WOOW_EMQX_PORT_MQTT"
+    },
+    {
+      "key": "port_mqtts",
+      "label": "MQTT over TLS 連接埠",
+      "description": "MQTT over TLS（EMQX 內附的自簽憑證）在主機上的連接埠（預設 8883）。不能和其他連接埠重複。儲存後會重新執行安裝程式並重新啟動 EMQX。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 1,
+      "max": 65535,
+      "default": 8883,
+      "required": true,
+      "apply": "install",
+      "env": "WOOW_EMQX_PORT_MQTTS"
+    },
+    {
+      "key": "port_ws",
+      "label": "WebSocket 連接埠",
+      "description": "MQTT over WebSocket 在主機上的連接埠（預設 8083）。不能和其他連接埠重複。儲存後會重新執行安裝程式並重新啟動 EMQX。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 1,
+      "max": 65535,
+      "default": 8083,
+      "required": true,
+      "apply": "install",
+      "env": "WOOW_EMQX_PORT_WS"
+    },
+    {
+      "key": "port_wss",
+      "label": "加密 WebSocket 連接埠",
+      "description": "MQTT over 加密 WebSocket（自簽憑證）在主機上的連接埠（預設 8084）。不能和其他連接埠重複。儲存後會重新執行安裝程式並重新啟動 EMQX。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 1,
+      "max": 65535,
+      "default": 8084,
+      "required": true,
+      "apply": "install",
+      "env": "WOOW_EMQX_PORT_WSS"
+    },
+    {
+      "key": "port_dashboard",
+      "label": "Dashboard 連接埠",
+      "description": "Dashboard、REST API 與入口 WebSocket（/mqtt）在主機上的連接埠（預設 18083）。不能和其他連接埠重複。儲存後會重新執行安裝程式並重新啟動 EMQX 與入口。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 1,
+      "max": 65535,
+      "default": 18083,
+      "required": true,
+      "apply": "install",
+      "env": "WOOW_EMQX_PORT_DASHBOARD"
+    }
+  ]
+}

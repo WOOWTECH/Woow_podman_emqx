@@ -6,3 +6,5 @@ EMQX_PUBLISH_WS
 EMQX_PUBLISH_WSS
 EMQX_PUBLISH_DASHBOARD
 EMQX_NGROK_REMOTE_ADDR
+# The Secret= line of the ngrok authtoken, or a comment while none is set (scripts/render-args.sh):
+EMQX_NGROK_SECRET_LINE

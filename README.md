@@ -109,12 +109,37 @@ restarts the broker only when something it reads has changed.
 | `WOOW_EMQX_PORT_WS` / `_WSS` | `8083` / `8084` | MQTT over WebSocket / secure WebSocket |
 | `WOOW_EMQX_PORT_DASHBOARD` | `18083` | Dashboard and REST API |
 | `WOOW_EMQX_MQTT_USER` | `woow` | MQTT user seeded on first start |
-| `WOOW_EMQX_NGROK` | `0` | `1` runs the ngrok tunnel (set by `--with-ngrok`) |
+| `WOOW_EMQX_NGROK` | `0` | `1` runs the ngrok tunnel (set by `--with-ngrok` or the settings page) |
 | `WOOW_EMQX_NGROK_REMOTE_ADDR` | empty | Reserved ngrok TCP address, for example `1.tcp.ngrok.io:12345` |
 | `EMQX_*` | | Any EMQX setting, passed to the broker unchanged (`EMQX_LOG__CONSOLE__LEVEL=info`, ...) |
 
 The env file must not hold credentials. `install.sh` refuses keys ending in `PASSWORD`, `SECRET`,
 `TOKEN` or `_KEY` that have a value.
+
+### Cockpit settings page
+
+Cockpit's Tools > Applications > EMQX > Settings edits the same env file and podman secret: the page runs this
+package's `scripts/settings.py` (fields in `config/settings.json`; the engine `scripts/lib/woow_app_settings.py` is
+byte-identical to the canonical copy in Woow_cockpit). Every `install.sh` run writes this checkout's path to
+`~/.config/emqx/package-dir`, which is how Cockpit finds the package. The settings match the Home Assistant add-on
+and PaaS:
+
+| Setting | Env key / secret | Applied by |
+|---|---|---|
+| Public MQTT (ngrok) | `WOOW_EMQX_NGROK` | re-running `install.sh` (installs or removes the tunnel) |
+| ngrok authtoken | secret `woow-emqx-ngrok-authtoken` | re-running `install.sh`, which restarts the tunnel |
+| ngrok reserved address (optional) | `WOOW_EMQX_NGROK_REMOTE_ADDR` | re-running `install.sh` |
+| Log level | `EMQX_LOG__CONSOLE__LEVEL` | restarting `emqx.service` |
+| Advanced: custom environment variables | a managed block at the end of the env file (`EMQX_*`) | restarting `emqx.service` |
+| Advanced: publish address, the five ports | `WOOW_EMQX_BIND`, `WOOW_EMQX_PORT_*` | re-running `install.sh` |
+
+Changes are applied in the background (`systemd-run --user`) and restart only running services; a stopped broker
+stays stopped and reads the new values when it starts. Because the page changes `EMQX_*` values the broker reads,
+the next `install.sh` run restarts the broker once more (it compares a hash of the env file). Custom variables cannot
+set what the package manages (`WOOW_*`, the unit's own `EMQX_NODE__*` and `EMQX_DASHBOARD__*`, the entrance and the
+ngrok listener `EMQX_LISTENERS__TCP__NGROK__*`), authentication and authorization (`EMQX_AUTHENTICATION*`,
+`EMQX_AUTHORIZATION*`: use the Dashboard), or names ending in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `_KEY`; a
+value cannot start with a quote.
 
 ### Secrets
 
@@ -124,7 +149,7 @@ The env file must not hold credentials. `install.sh` refuses keys ending in `PAS
 | `woow-emqx-node-cookie` | Erlang node identity | env `EMQX_NODE__COOKIE`; keep it with the data volume for restore. |
 | `woow-emqx-mqtt-password` | MQTT user `WOOW_EMQX_MQTT_USER` | Not mounted. It is the source of the bootstrap file below. |
 | `woow-emqx-mqtt-bootstrap` | Seeds the MQTT user | A 0400 file for the `emqx` user. EMQX imports it when the authenticator starts and never overwrites an existing user. |
-| `woow-emqx-ngrok-authtoken` | ngrok | env `NGROK_AUTHTOKEN` for the tunnel container, created with `--with-ngrok` only |
+| `woow-emqx-ngrok-authtoken` | ngrok | env `NGROK_AUTHTOKEN` for the tunnel container, only once a real authtoken is set. Until then it holds a random placeholder (label `io.woowtech.placeholder=true`): the settings page shows "not set", backups leave it out and the tunnel waits. |
 
 Read a value in a private terminal:
 
@@ -181,6 +206,11 @@ scripts/install.sh --without-ngrok                             # remove the tunn
 
 For a stable address, reserve one in the ngrok dashboard and set `WOOW_EMQX_NGROK_REMOTE_ADDR`.
 WebSocket (8083) is not tunneled; use the Cloudflare tunnel for that.
+
+The Cockpit settings page can switch the tunnel on and take the ngrok authtoken as well. While the tunnel is on but
+has no authtoken (for example `--with-ngrok` run non-interactively without `NGROK_AUTHTOKEN`), its container waits
+and logs `ngrok authtoken is not set`; it opens once the authtoken is entered on the settings page (or `install.sh`
+runs again with `NGROK_AUTHTOKEN`).
 
 ## Upgrade
 
@@ -322,17 +352,20 @@ config/base.hocon        authenticator defaults, installed to ~/.config/emqx/bas
 scripts/                 install, upgrade, uninstall, backup, restore, ngrok-url, migrate-legacy
 scripts/legacy-common.sh the rename-vs-capture rollback helpers and the volume adoption proof
 scripts/render-args.sh   values computed from the env file (shared by install.sh and tests/dryrun.sh)
-scripts/lib/             vendored quadlet-lib (do not edit; CI checks its hash)
+scripts/lib/             vendored quadlet-lib (do not edit; CI checks its hash) and the settings engine woow_app_settings.py
+scripts/settings.py      entry point of the Cockpit settings page (runs scripts/lib/woow_app_settings.py); fields in config/settings.json
 tests/dryrun.sh          render + Quadlet 4.9.3 dry-run + systemd-analyze verify (CI and local)
 tests/smoke.sh           post-install checks on a host
 tests/lint-repo.sh       credential scan, compose removal, README and EMQX invariants (CI)
 tests/rollback-model.sh  the rollback model and the adoption proof, against tests/shims (CI)
 tests/shims/             podman and systemctl doubles; no container is ever created
+tests/test_app_settings.py  the settings page contract: manifest, engine pin, get/apply and install.sh's helpers (shims, CI)
 docs/migration-rehearsal-toypark1234.md   output of the end-to-end rehearsal of the migration
 ```
 
 Development checks, all static, no containers: `bash tests/dryrun.sh`,
-`shellcheck -x scripts/*.sh tests/*.sh`, `tests/lint-repo.sh`, `tests/rollback-model.sh`.
+`shellcheck -x scripts/*.sh tests/*.sh`, `tests/lint-repo.sh`, `tests/rollback-model.sh`,
+`python3 -m unittest discover -s tests -p 'test_*.py'`.
 
 ## Troubleshooting
 
