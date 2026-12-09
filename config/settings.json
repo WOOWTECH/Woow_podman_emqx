@@ -19,7 +19,7 @@
     {
       "key": "ngrok_enabled",
       "label": "對外開放 MQTT（ngrok）",
-      "description": "透過你自己的 ngrok 帳號，把原生 MQTT 開成網際網路上的公開 TCP 位址（明文、沒有 TLS）。通道接到只聽本機的專用監聽埠（PROXY protocol，EMQX 看得到每個用戶端的真實來源位址），區網的 MQTT 連接埠不受影響；經 ngrok 連入的用戶端一樣要用 MQTT 帳密登入。需要先填 ngrok Authtoken，沒填時通道會停著等待。公開位址會印在 emqx-ngrok 的日誌（scripts/ngrok-url.sh 可讀出）。8083（MQTT over WebSocket）不經 ngrok，請改用 Cloudflare Tunnel。儲存後會重新執行安裝程式，安裝或移除通道。",
+      "description": "透過你自己的 ngrok 帳號，把原生 MQTT 開成網際網路上的公開 TCP 位址（明文、沒有 TLS）。通道接到只聽本機的專用監聽埠（PROXY protocol，EMQX 看得到每個用戶端的真實來源位址），區網的 MQTT 連接埠不受影響。經 ngrok 連入的用戶端和區網一樣要通過 EMQX 的驗證（預設要 MQTT 帳密）；開著通道時，請勿在 Dashboard 關閉驗證或允許匿名登入。需要先填 ngrok Authtoken，沒填時通道會停著等待。公開位址會印在 emqx-ngrok 的日誌（scripts/ngrok-url.sh 可讀出）。8083（MQTT over WebSocket）不經 ngrok，請改用 Cloudflare Tunnel。儲存後會重新執行安裝程式，安裝或移除通道。",
       "type": "boolean",
       "true_value": "1",
       "false_value": "0",
@@ -90,7 +90,7 @@
     {
       "key": "bind",
       "label": "發布位址",
-      "description": "各連接埠發布在哪個位址：127.0.0.1（只有這台主機，預設）、這台主機的某個 IPv4 位址（例如區網位址），或 all（所有位址，含 IPv6）。開到區網之所以安全，是因為 MQTT 一律要帳密；Dashboard 也會一起開放。儲存後會重新執行安裝程式並重新啟動 EMQX。",
+      "description": "各連接埠發布在哪個位址：127.0.0.1（只有這台主機，預設）、這台主機的某個 IPv4 位址（例如區網位址），或 all（所有位址，含 IPv6）。開到區網之所以安全，是因為預設 MQTT 一律要帳密（在 Dashboard 關閉驗證就不再成立）；Dashboard 也會一起開放。儲存後會重新執行安裝程式並重新啟動 EMQX。",
       "type": "text",
       "group": "advanced",
       "maxlength": 15,
