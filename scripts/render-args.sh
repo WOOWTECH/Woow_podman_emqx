@@ -25,7 +25,7 @@ render_args() {
   # EMQX_NGROK_AUTH=absent while the woow-emqx-ngrok-authtoken secret is missing or is the placeholder the
   # settings page shows as "not set": the unit then has no Secret= line and ngrok.sh waits with "ngrok
   # authtoken is not set". Unset (tests/dryrun.sh) renders the Secret= line.
-  if [[ ${EMQX_NGROK_AUTH:-set} == absent ]]; then
+  if [[ ${EMQX_NGROK_AUTH:-real} == absent ]]; then
     RENDER_ARGS+=("EMQX_NGROK_SECRET_LINE=# no authtoken set: ngrok.sh waits")
   else
     RENDER_ARGS+=("EMQX_NGROK_SECRET_LINE=Secret=woow-emqx-ngrok-authtoken,type=env,target=NGROK_AUTHTOKEN")

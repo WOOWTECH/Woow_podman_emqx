@@ -74,11 +74,11 @@ app_guard_containers
 # shellcheck disable=SC2034 # read by render_args (scripts/render-args.sh)
 EMQX_NGROK_AUTH=absent
 if [[ -n ${NGROK_AUTHTOKEN:-} ]] || app_secret_is_set woow-emqx-ngrok-authtoken; then
-  EMQX_NGROK_AUTH=set
+  EMQX_NGROK_AUTH=real
 elif [[ $with_ngrok == 1 && $dry == 0 && -t 0 ]]; then
   read -r -s -p "ngrok authtoken (input hidden; empty = enter it later on the settings page): " NGROK_AUTHTOKEN
   echo >&2
-  [[ -z $NGROK_AUTHTOKEN ]] || EMQX_NGROK_AUTH=set
+  [[ -z $NGROK_AUTHTOKEN ]] || EMQX_NGROK_AUTH=real
 fi
 if [[ $with_ngrok == 1 && $EMQX_NGROK_AUTH == absent ]]; then
   ql_warn "ngrok is on but has no authtoken: the tunnel waits until one is set (on the settings page, or with NGROK_AUTHTOKEN in the environment of $0)"
