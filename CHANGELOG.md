@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settings engine 2.0.3 candidate (Woow_cockpit commit `07c1731e0087e78274d846d540e377fc8159e379`): bound replay checks the observed run ID under the settings lock; new run IDs include random entropy. Legacy unbound replay remains available to old clients.
+
 - `tests/smoke.sh` no longer fails A4 (Dashboard login with the generated password) and A5/A6/A10 (anonymous login refused,
   this package's MQTT user, other users' topics denied) after a Home Assistant import. The Cockpit's import restores Home
   Assistant's Dashboard accounts, authentication and ACL on purpose (as restoring a backup on Home Assistant OS does) and
