@@ -129,6 +129,8 @@ Cockpit 的「工具 → 應用軟體 → EMQX → 設定」改的是同一份 e
 自訂環境變數不能設定套件管理的變數（`WOOW_*`、本單元自己設定的 `EMQX_NODE__*`、`EMQX_DASHBOARD__*`、入口與 ngrok
 專用監聽埠 `EMQX_LISTENERS__TCP__NGROK__*`）、帳號驗證與授權（`EMQX_AUTHENTICATION*`、`EMQX_AUTHORIZATION*`，請在
 Dashboard 設定），也不能設定結尾為 `PASSWORD`、`PASSWD`、`SECRET`、`TOKEN`、`_KEY` 的名稱；值不能以引號開頭。
+會把上述設定整組蓋掉的上層名稱（`EMQX_NODE`、`EMQX_DASHBOARD`、`EMQX_LISTENERS`、`EMQX_LISTENERS__TCP`、
+`EMQX_LISTENERS__TCP__NGROK`、`EMQX_LISTENERS__WS`，以及其下入口與預設 WebSocket 監聽埠的名稱）也不能設定。
 
 ### Secrets
 

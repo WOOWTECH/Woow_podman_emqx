@@ -139,7 +139,9 @@ the next `install.sh` run restarts the broker once more (it compares a hash of t
 set what the package manages (`WOOW_*`, the unit's own `EMQX_NODE__*` and `EMQX_DASHBOARD__*`, the entrance and the
 ngrok listener `EMQX_LISTENERS__TCP__NGROK__*`), authentication and authorization (`EMQX_AUTHENTICATION*`,
 `EMQX_AUTHORIZATION*`: use the Dashboard), or names ending in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `_KEY`; a
-value cannot start with a quote.
+value cannot start with a quote. The parent names that would set those as a whole object (`EMQX_NODE`,
+`EMQX_DASHBOARD`, `EMQX_LISTENERS`, `EMQX_LISTENERS__TCP`, `EMQX_LISTENERS__TCP__NGROK`, `EMQX_LISTENERS__WS` and the
+entrance and default WebSocket listener names below it) are refused too.
 
 ### Secrets
 
