@@ -72,7 +72,7 @@
     {
       "key": "env_vars",
       "label": "自訂環境變數",
-      "description": "用於進階設定的 EMQX 環境變數（KEY=VALUE），只有 EMQX_ 開頭的會被 EMQX 讀取，兩個底線代表下一層設定，例如 EMQX_MQTT__MAX_PACKET_SIZE=2MB（值不能以引號開頭；需要加引號的設定請改在 Dashboard 設定）。請參閱 https://docs.emqx.com/en/emqx/v5.8/configuration/configuration.html 。MQTT 帳號驗證與授權請在 Dashboard 設定；密碼、金鑰類的變數、ngrok 專用監聽埠與套件管理的變數不能在這裡設定。儲存後會重新啟動 EMQX。",
+      "description": "用於進階設定的 EMQX 環境變數（KEY=VALUE），只有 EMQX_ 開頭的會被 EMQX 讀取，兩個底線代表下一層設定，例如 EMQX_MQTT__MAX_PACKET_SIZE=2MB（值不能以引號開頭；需要加引號的設定請改在 Dashboard 設定）。請參閱 https://docs.emqx.com/en/emqx/v5.8/configuration/configuration.html 。MQTT 帳號驗證與授權請在 Dashboard 設定；密碼、金鑰類的變數、Erlang 執行環境與啟動腳本的變數（例如 ERL_ 開頭的變數、EPMD_ARGS）、ngrok 專用監聽埠與套件管理的變數不能在這裡設定。儲存後會重新啟動 EMQX。",
       "type": "env_list",
       "group": "advanced",
       "max_items": 64,
@@ -87,7 +87,10 @@
         "EMQX_LISTENERS", "EMQX_LISTENERS__TCP", "EMQX_LISTENERS__TCP__NGROK", "EMQX_LISTENERS__TCP__NGROK__*",
         "EMQX_LISTENERS__WS", "EMQX_LISTENERS__WS__ENTRANCE", "EMQX_LISTENERS__WS__ENTRANCE__*",
         "EMQX_LISTENERS__WS__DEFAULT", "EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET",
-        "EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__PROXY_*"
+        "EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__PROXY_*",
+        "ERL_*", "EPMD_ARGS", "ESCRIPT_*", "ROOTDIR", "RELDIR", "BINDIR", "EMU", "PROGNAME",
+        "CODE_LOADING_MODE", "DEBUG", "IS_ELIXIR", "EMQX_CONSOLE_FLAVOR", "BASE_RUNNER_ROOT_DIR",
+        "EMQX_SSL_DIST_OPTFILE"
       ],
       "apply": "runtime",
       "restart": ["emqx.service"]

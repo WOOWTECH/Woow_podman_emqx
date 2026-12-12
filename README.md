@@ -146,8 +146,11 @@ entrance and default WebSocket listener names below it) are refused too. Names a
 case or with other runs of `__` is the same setting and is refused as well, and so is every parent path of a setting
 the package manages (for example `EMQX_LOG` and `EMQX_LOG__CONSOLE` above the log level). The names the image's start
 scripts read for the node name, the Erlang cookie and the boot settings (`EMQX_NODE_NAME`, `EMQX_NODE_COOKIE`,
-`EMQX_NAME`, `EMQX_HOST`, `EMQX_BOOT_CONFIGS`) are refused too. Names below the listeners the package does not own,
-such as `EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS`, can still be set.
+`EMQX_NAME`, `EMQX_HOST`, `EMQX_BOOT_CONFIGS`) are refused too, and so are the Erlang runtime variables the image's
+start script, `erlexec` and `escript` read (`ERL_*`, `EPMD_ARGS`, `ESCRIPT_*`, `ROOTDIR`, `RELDIR`, `BINDIR`, `EMU`,
+`PROGNAME`, `CODE_LOADING_MODE`, `DEBUG`, `IS_ELIXIR`, `EMQX_CONSOLE_FLAVOR`, `BASE_RUNNER_ROOT_DIR`,
+`EMQX_SSL_DIST_OPTFILE`): none of them is an EMQX setting. Names below the listeners the package does not own, such as
+`EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS`, can still be set.
 
 ### Secrets
 

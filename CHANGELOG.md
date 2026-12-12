@@ -25,6 +25,12 @@
   `EMQX_LISTENERS__SSL__DEFAULT__BIND`, `EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__MQTT_PATH`, ...). A Cockpit release
   that does not accept engine 2.0.5 still reads and saves the page but answers 重新套用 of a run with
   `replay-unsupported`.
+- Custom variables refuse the Erlang runtime variables that the image's start script (`bin/emqx` of EMQX 5.8.9),
+  `erlexec` and `escript` read: `ERL_*`, `EPMD_ARGS`, `ESCRIPT_*`, `ROOTDIR`, `RELDIR`, `BINDIR`, `EMU`, `PROGNAME`,
+  `CODE_LOADING_MODE`, `DEBUG`, `IS_ELIXIR`, `EMQX_CONSOLE_FLAVOR`, `BASE_RUNNER_ROOT_DIR` and `EMQX_SSL_DIST_OPTFILE`
+  (`env-reserved`, before the env file is written or anything restarts). None of them is an EMQX setting; EMQX settings
+  stay `EMQX_*` names. A list saved earlier is not checked again: remove such names from the managed block of
+  `~/.config/emqx/emqx.env` if it has any.
 - Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored engine): numbers beyond 2^53 are refused instead of
   failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and
   clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is
