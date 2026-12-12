@@ -164,14 +164,25 @@ is updated too. The import never overwrites an existing user, so the Dashboard c
   for a hub that must see multiple users' topics. Edits in the dashboard persist across restarts.
 - **Anonymous clients are refused** with `Connection Refused: not authorised`. That is expected. To
   deliberately allow anonymous access on a closed network, disable the authenticator in the Dashboard.
-  The change is stored in `cluster.hocon`, which outranks `base.hocon`.
+  The change is stored in `cluster.hocon`, which outranks `base.hocon`. The ngrok tunnel then stays closed.
 - **Check everything:** `tests/smoke.sh` (use `--quick` to skip the MQTT client checks).
 
 ## ngrok TCP tunnel (optional)
 
 This tunnel publishes raw MQTT on the internet. It forwards through a private PROXY protocol v2
-listener, so EMQX can see the client's real address. Authentication is enforced, and `install.sh`
-stops the tunnel whenever the smoke test fails.
+listener, so EMQX can see the client's real address. Clients that come in through it must authenticate:
+
+- The tunnel listener (`tcp:ngrok`) refuses clients without a username (`enable_authn = quick_deny_anonymous`,
+  set in the unit, so the env file cannot relax it).
+- Before the tunnel opens, and every 30 seconds while it runs, the tunnel container (`config/ngrok-guard.sh`)
+  connects to that listener once without a username and once with made-up credentials. The tunnel runs only
+  while EMQX refuses both as a credential check (MQTT return code 4 or 5); any other answer, no answer or a late
+  one counts as not checked. Then the tunnel is stopped at that check (so at most about 30 seconds after, for
+  example, the authenticator was disabled in the Dashboard or an imported Home Assistant configuration has none),
+  its address is retracted, and the log says why. It opens by itself within about a minute once authentication
+  is set up again; no restart is needed.
+- The LAN listeners and the topic rules are unchanged, and `install.sh` still stops the tunnel whenever the
+  smoke test fails.
 
 ```bash
 NGROK_AUTHTOKEN=<your-token> scripts/install.sh --with-ngrok   # or omit the variable and type it at the hidden prompt
