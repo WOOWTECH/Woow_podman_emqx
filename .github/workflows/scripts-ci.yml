@@ -39,3 +39,23 @@ jobs:
 
       - name: smoke.sh A4 (--keep-dashboard-password / --skip-dashboard-login)
         run: tests/smoke-a4.sh
+
+  ngrok-guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck, busybox and netcat
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck busybox netcat-openbsd
+          shellcheck --version | sed -n 2p
+
+      # config/ is outside the vendored shellcheck step (scripts/**/*.sh tests/*.sh).
+      - name: shellcheck the tunnel guard
+        run: shellcheck config/ngrok-guard.sh
+
+      # config/ngrok-guard.sh under dash and under busybox (the ngrok alpine image's shell and tools) against a
+      # fake tcp:ngrok listener: the tunnel opens only while clients without valid MQTT credentials are refused.
+      - name: ngrok tunnel guard
+        run: python3 -m unittest discover -s tests -p 'test_ngrok_guard.py' -v

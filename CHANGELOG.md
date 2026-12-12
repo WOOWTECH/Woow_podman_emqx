@@ -2,26 +2,37 @@
 
 ## Unreleased
 
-- Settings engine 2.0.4 candidate: refuse settings, actions and retries when systemd state cannot be confirmed, before writing settings or starting a job; pinned by SHA-256.
-
-- Settings engine 2.0.3 candidate (Woow_cockpit commit `07c1731e0087e78274d846d540e377fc8159e379`): bound replay checks the observed run ID under the settings lock; new run IDs include random entropy. Legacy unbound replay remains available to old clients.
-
+- Cockpit settings page (protocol v2, aligned with the Home Assistant add-on and PaaS): `config/settings.json`, the
+  shared engine `scripts/lib/woow_app_settings.py` 2.0.4 (byte-identical to Woow_cockpit `app-settings/`; version and
+  SHA-256 pinned by the tests) and its stub `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken
+  (podman secret), the reserved ngrok address and log level, plus advanced custom `EMQX_*` variables, publish address
+  and ports. `install.sh` records the checkout in `~/.config/emqx/package-dir`.
+- Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored 2.0.4): numbers beyond 2^53 are refused instead of
+  failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and
+  clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is
+  written, and a later failure says exactly what was stored (`partial`), which 重新套用 then applies; 重新套用 asks the
+  run's confirmations again (`{"confirm": true}`). A retry bound to a run ID is checked against that run under the
+  settings lock and new run IDs include random entropy (a legacy unbound retry remains available to old clients).
+  Settings, actions and retries are refused when the systemd state cannot be confirmed, before settings are written
+  or a job starts. The tests' fake podman answers a missing secret with podman's own "no such secret" message.
+- The ngrok authtoken secret is a labelled placeholder (`io.woowtech.placeholder=true`) until a real one is set, and
+  only a real one reaches the tunnel container (it waits with `ngrok authtoken is not set` otherwise). A non-interactive
+  `--with-ngrok` without `NGROK_AUTHTOKEN` now installs the waiting tunnel instead of stopping; a replaced authtoken
+  restarts the tunnel at the next `install.sh` run; backups leave the placeholder out.
+- Hardening of the optional ngrok tunnel: it now opens only while EMQX requires valid MQTT credentials. The tunnel
+  listener refuses clients without a username (`enable_authn = quick_deny_anonymous`, set in `quadlet/emqx.container`
+  so the env file cannot relax it), and the tunnel container's new `config/ngrok-guard.sh` connects to that listener
+  once without a username and once with made-up credentials before the tunnel starts and every 30 seconds; the tunnel
+  runs only while EMQX refuses both as a credential check (MQTT return code 4 or 5; any other answer, none or a late
+  one counts as not checked), otherwise it is stopped at that check, its address is retracted and the log says why. It
+  opens again by itself once authentication is set up in the Dashboard. `config/ngrok.sh` (shared with PaaS), the LAN
+  listeners and the topic rules are unchanged. `tests/test_ngrok_guard.py` runs the guard under dash and busybox.
 - `tests/smoke.sh` no longer fails A4 (Dashboard login with the generated password) and A5/A6/A10 (anonymous login refused,
   this package's MQTT user, other users' topics denied) after a Home Assistant import. The Cockpit's import restores Home
   Assistant's Dashboard accounts, authentication and ACL on purpose (as restoring a backup on Home Assistant OS does) and
   leaves the marker `woow-ha-import.json` in the data volume; with the marker those checks print WARN, everything else
   (units, health, ports, entrance, A7-A9) still counts. Without it every `scripts/upgrade.sh` after an import failed the
   smoke test and rolled the upgrade back. `tests/smoke-a4.sh` covers it.
-- Cockpit settings page (protocol v2, aligned with the Home Assistant add-on and PaaS): `config/settings.json`, the
-  shared engine `scripts/lib/woow_app_settings.py` 2.0.1 (byte-identical to Woow_cockpit `app-settings/`) and its stub
-  `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken (podman secret), the reserved ngrok
-  address and log level, plus advanced custom `EMQX_*` variables, publish address and ports. `install.sh` records the
-  checkout in `~/.config/emqx/package-dir`.
-- Settings engine 2.0.2 (byte-identical to Woow_cockpit `app-settings/`, SHA-256 pinned by the tests): numbers beyond 2^53 are refused instead of failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is written, and a later failure says exactly what was stored (`partial`), which 重新套用 then applies; 重新套用 asks the run's confirmations again (`{"confirm": true}`). The tests' fake podman answers a missing secret with podman's own "no such secret" message.
-- The ngrok authtoken secret is a labelled placeholder (`io.woowtech.placeholder=true`) until a real one is set, and
-  only a real one reaches the tunnel container (it waits with `ngrok authtoken is not set` otherwise). A non-interactive
-  `--with-ngrok` without `NGROK_AUTHTOKEN` now installs the waiting tunnel instead of stopping; a replaced authtoken
-  restarts the tunnel at the next `install.sh` run; backups leave the placeholder out.
 
 ## 7.0.0 — 2026-11-11 (BREAKING: MQTT topic authorization)
 

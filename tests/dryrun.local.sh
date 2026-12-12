@@ -21,7 +21,7 @@ check "example publishes the dashboard on 127.0.0.1" has_line example emqx.conta
 check "BIND=all omits the host address" has_line fixture-lan emqx.container 'PublishPort=21883:1883'
 check "moved ports are rendered" has_line fixture-ports-moved emqx.container 'PublishPort=127.0.0.1:28183:18083'
 check "ngrok uses the broker network namespace" has_line example+optional emqx-ngrok.container 'Network=container:woow-emqx'
-check "ngrok uses the filtered supervisor" has_line example+optional emqx-ngrok.container 'Exec=/opt/woow/ngrok.sh'
+check "ngrok runs behind the credential guard" has_line example+optional emqx-ngrok.container 'Exec=/opt/woow/ngrok-guard.sh'
 check "ngrok with a reserved address" has_line lan+ngrok emqx-ngrok.container \
   'Environment=NGROK_REMOTE_ADDR=1.tcp.ngrok.io:12345'
 check "ngrok reads a set authtoken from its secret" has_line example+optional emqx-ngrok.container \
@@ -48,3 +48,12 @@ reject() { # reject <description> <KEY> <bad value>
 reject "a bind address with shell metacharacters" WOOW_EMQX_BIND '127.0.0.1;touch /tmp/x'
 reject "a port out of range" WOOW_EMQX_PORT_MQTT 70000
 reject "a port used by two knobs" WOOW_EMQX_PORT_WS 1883
+
+# The tunnel listener: loopback, PROXY protocol, no client without a username, set by the unit (beats the env file).
+for line in 'Environment=EMQX_LISTENERS__TCP__NGROK__ENABLE_AUTHN=quick_deny_anonymous' \
+  'Environment=EMQX_LISTENERS__TCP__NGROK__PROXY_PROTOCOL=true' \
+  'Environment="EMQX_LISTENERS__TCP__NGROK__BIND=\"127.0.0.1:1884\""'; do
+  check "the tunnel listener: ${line#Environment=}" has_line example emqx.container "$line"
+done
+check "the guard and the shared supervisor are both mounted" has_line example+optional emqx-ngrok.container \
+  'Volume=%h/.config/emqx/ngrok-guard.sh:/opt/woow/ngrok-guard.sh:ro,Z'

@@ -174,13 +174,20 @@ read -rs -p 'new dashboard password: ' p; printf '%s' "$p" | podman secret creat
 - **主題權限：** 預設的 `woow` 使用者可用 `woow/#`。需要跨使用者主題的 HA／n8n 等 Hub，請在
   Dashboard 建立 superuser 或增加 ACL；Dashboard 修改會保留於資料卷。
 - **匿名客戶端會被拒絕**，訊息為 `Connection Refused: not authorised`，這是預期行為。若要在封閉網路刻意
-  允許匿名，請在 Dashboard 停用認證器；該變更存在 `cluster.hocon`，優先於 `base.hocon`。
+  允許匿名，請在 Dashboard 停用認證器；該變更存在 `cluster.hocon`，優先於 `base.hocon`。此時 ngrok 通道不會開通。
 - **全面檢查：** `tests/smoke.sh`（加 `--quick` 可略過 MQTT 客戶端檢查）。
 
 ## ngrok TCP 通道（選用）
 
 此通道會把 raw MQTT 公開到網際網路。它透過私有的 PROXY protocol v2 listener 轉送，讓 EMQX
-看得到客戶端真實 IP。認證強制啟用；只要 smoke 測試失敗，`install.sh` 就會停止通道。
+看得到客戶端真實 IP。經通道連入一定要驗證：
+
+- 專用監聽埠（`tcp:ngrok`）拒絕沒有帳號的用戶端（`enable_authn = quick_deny_anonymous`，寫在單元裡，env 檔無法放寬）。
+- 開通前與開通後每 30 秒，通道容器（`config/ngrok-guard.sh`）用「沒有帳號」與「隨機帳密」各試連一次專用監聽埠，
+  兩次都被 EMQX 以帳密檢查的結果拒絕（MQTT 回應代碼 4 或 5）才開通道；其他回應、沒有回應或回應太慢都算沒有確認。
+  此時在那次檢查就停止通道（所以例如在 Dashboard 停用了驗證器，或匯入的 Home Assistant 設定沒有驗證時，最多約
+  30 秒）、撤回公開位址，並在日誌說明原因。在 Dashboard 設好驗證後，約一分鐘內自動開通，不必重新啟動。
+- 區網的監聽埠與主題權限規則不受影響；只要 smoke 測試失敗，`install.sh` 也會停止通道。
 
 ```bash
 NGROK_AUTHTOKEN=<your-token> scripts/install.sh --with-ngrok   # 或不設變數，在隱藏提示中輸入
