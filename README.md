@@ -141,7 +141,13 @@ ngrok listener `EMQX_LISTENERS__TCP__NGROK__*`), authentication and authorizatio
 `EMQX_AUTHORIZATION*`: use the Dashboard), or names ending in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `_KEY`; a
 value cannot start with a quote. The parent names that would set those as a whole object (`EMQX_NODE`,
 `EMQX_DASHBOARD`, `EMQX_LISTENERS`, `EMQX_LISTENERS__TCP`, `EMQX_LISTENERS__TCP__NGROK`, `EMQX_LISTENERS__WS` and the
-entrance and default WebSocket listener names below it) are refused too.
+entrance and default WebSocket listener names below it) are refused too. Names are compared the way EMQX reads them
+(settings engine 2.0.5 with `"hocon_prefix": "EMQX_"` in `config/settings.json`): a refused name written in another
+case or with other runs of `__` is the same setting and is refused as well, and so is every parent path of a setting
+the package manages (for example `EMQX_LOG` and `EMQX_LOG__CONSOLE` above the log level). The names the image's start
+scripts read for the node name, the Erlang cookie and the boot settings (`EMQX_NODE_NAME`, `EMQX_NODE_COOKIE`,
+`EMQX_NAME`, `EMQX_HOST`, `EMQX_BOOT_CONFIGS`) are refused too. Names below the listeners the package does not own,
+such as `EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS`, can still be set.
 
 ### Secrets
 

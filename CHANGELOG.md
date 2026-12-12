@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Cockpit settings page (protocol v2, aligned with the Home Assistant add-on and PaaS): `config/settings.json`, the
-  shared engine `scripts/lib/woow_app_settings.py` 2.0.4 (byte-identical to Woow_cockpit `app-settings/`; version and
+  shared engine `scripts/lib/woow_app_settings.py` 2.0.5 (byte-identical to Woow_cockpit `app-settings/`; version and
   SHA-256 pinned by the tests) and its stub `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken
   (podman secret), the reserved ngrok address and log level, plus advanced custom `EMQX_*` variables, publish address
   and ports. `install.sh` records the checkout in `~/.config/emqx/package-dir`. The ngrok fields only install, remove
@@ -14,9 +14,18 @@
   `EMQX_LISTENERS__TCP`, `EMQX_LISTENERS__TCP__NGROK`, `EMQX_LISTENERS__WS`, `EMQX_LISTENERS__WS__ENTRANCE`,
   `EMQX_LISTENERS__WS__DEFAULT`, `EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET`, `EMQX_NODE` and `EMQX_DASHBOARD`. EMQX reads
   such a variable as a whole HOCON object, so `EMQX_LISTENERS__TCP__NGROK={...}` could otherwise set the tunnel
-  listener. Deeper names of the listeners the package does not own still pass. The shared engine compares names
-  case-sensitively.
-- Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored 2.0.4): numbers beyond 2^53 are refused instead of
+  listener. Deeper names of the listeners the package does not own still pass.
+- Settings engine 2.0.5, and custom variables declare `"hocon_prefix": "EMQX_"`: names are compared the way EMQX reads
+  them. A refused name in another case or with other runs of `__` is the same setting and is refused too, and so is
+  every parent path of what the unit, the page and the deny list protect (for example `EMQX_LOG` and
+  `EMQX_LOG__CONSOLE` above the log level); the answer is `env-reserved`, before the env file is written or anything
+  restarts. The names the image's start scripts read for the node name, the Erlang cookie and the boot settings
+  (`EMQX_NODE_NAME`, `EMQX_NODE_COOKIE`, `EMQX_NAME`, `EMQX_HOST`, `EMQX_BOOT_CONFIGS`) are refused as well. Names below
+  the listeners the package does not own still apply (`EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS`,
+  `EMQX_LISTENERS__SSL__DEFAULT__BIND`, `EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__MQTT_PATH`, ...). A Cockpit release
+  that does not accept engine 2.0.5 still reads and saves the page but answers 重新套用 of a run with
+  `replay-unsupported`.
+- Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored engine): numbers beyond 2^53 are refused instead of
   failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and
   clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is
   written, and a later failure says exactly what was stored (`partial`), which 重新套用 then applies; 重新套用 asks the
