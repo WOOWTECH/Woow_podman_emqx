@@ -116,6 +116,8 @@ app_backup_secrets() {
   (umask 077 && mkdir -p -- "$dest/secrets") || ql_die "cannot create $dest/secrets"
   while IFS= read -r name; do
     podman secret exists "$name" >/dev/null 2>&1 || continue
+    # A placeholder holds no value anybody set: restored, it would turn into a "set" random token.
+    if app_secret_is_placeholder "$name"; then continue; fi
     # Podman's inspect formatter appends one display newline. Command
     # substitution removes it while preserving the CSV's internal newline.
     value=$(app_secret_read "$name") || ql_die "cannot read secret $name"
@@ -134,6 +136,61 @@ app_restore_secrets() {
     [[ -s $source/secrets/$name ]] || continue
     ql_secret_ensure "$name" "file:$source/secrets/$name" --replace
   done < <(app_secret_names)
+}
+
+# ---- the settings page (scripts/settings.py + config/settings.json, the Cockpit's 應用軟體 page) -------
+# app_record_package_dir: ~/.config/emqx/package-dir names this checkout (one absolute path, mode 0600) so
+# the Cockpit finds scripts/settings.py. Every install run rewrites it; a dry-run writes nothing.
+app_record_package_dir() {
+  local dir=${ENV_FILE%/*}
+  [[ ${QL_DRY_RUN:-0} == 1 ]] && return 0
+  mkdir -p -- "$dir" || ql_die "cannot create $dir"
+  if ! (umask 077 && printf '%s\n' "$REPO" >"$dir/package-dir.tmp") || ! mv -f -- "$dir/package-dir.tmp" "$dir/package-dir"; then
+    ql_die "cannot write $dir/package-dir"
+  fi
+}
+
+# app_secret_is_placeholder <name>: the secret only exists so that a Quadlet Secret= line can resolve (podman
+# secrets cannot be empty); nobody set its value. Label io.woowtech.placeholder=true: the settings page shows
+# such a secret as "not set" and replaces it in place (podman secret create --replace) when a value is entered.
+app_secret_is_placeholder() {
+  [[ $(podman secret inspect --format '{{index .Spec.Labels "io.woowtech.placeholder"}}' "$1" 2>/dev/null) == true ]]
+}
+
+# app_secret_is_set <name>: the secret exists and holds a value somebody set
+app_secret_is_set() {
+  podman secret exists "$1" >/dev/null 2>&1 || return 1
+  ! app_secret_is_placeholder "$1"
+}
+
+# app_secret_placeholder <name>: create a random placeholder when the secret does not exist yet; an existing
+# secret is kept. Either way it is recorded for uninstall.sh --purge.
+app_secret_placeholder() {
+  local name=$1
+  if ! podman secret exists "$name" >/dev/null 2>&1; then
+    if [[ ${QL_DRY_RUN:-0} == 1 ]]; then
+      ql_info "[dry-run] would create the placeholder secret $name"
+      return 0
+    fi
+    head -c 32 /dev/urandom | base64 -w0 | podman secret create --label "io.woowtech.app=$APP" \
+      --label io.woowtech.placeholder=true "$name" - >/dev/null || ql_die "cannot create the placeholder secret $name"
+    ql_info "created the placeholder secret $name (not set: enter a value on the settings page)"
+  fi
+  ql_secret_ensure "$name" random:32
+}
+
+# app_secret_changed <name>: true when the secret was created or replaced since the last install run (its ID and
+# update time differ from the ones recorded then). The first run only records them; a dry-run only compares.
+app_secret_changed() {
+  local stamp now was
+  stamp="$(app_state_dir)/secret-$1.stamp"
+  now=$(podman secret inspect --format '{{.ID}} {{.UpdatedAt}}' "$1" 2>/dev/null) || now=''
+  was=$(cat -- "$stamp" 2>/dev/null) || was=''
+  if [[ ${QL_DRY_RUN:-0} != 1 ]]; then
+    mkdir -p -- "${stamp%/*}" || ql_die "cannot create ${stamp%/*}"
+    printf '%s\n' "$now" >"$stamp" || ql_die "cannot write $stamp"
+  fi
+  [[ -n $was && $now != "$was" ]]
 }
 
 # app_guard_containers: a same-named container that Quadlet does not manage would be deleted by

@@ -18,7 +18,8 @@ ContainerName=woow-emqx-ngrok
 Image=docker.io/ngrok/ngrok:3.39.11-alpine@sha256:187e588f6c4efe3b29cd3eea9fcd768a1afa7342319e3cee9aeb5af6a9cf64fd
 Network=container:woow-emqx
 Label=io.woowtech.stack=emqx
-Secret=woow-emqx-ngrok-authtoken,type=env,target=NGROK_AUTHTOKEN
+# The authtoken: a Secret= line, or a comment while none is set (scripts/render-args.sh).
+@@EMQX_NGROK_SECRET_LINE@@
 Environment=NGROK_REMOTE_ADDR=@@EMQX_NGROK_REMOTE_ADDR@@
 Environment=WOOW_NGROK_UPSTREAM=127.0.0.1:1884
 Environment=WOOW_NGROK_PROXY_PROTOCOL=true

@@ -6,10 +6,15 @@
 # The optional ngrok unit with a reserved address and every port on all interfaces.
 run_variant lan+ngrok "$REPO/tests/fixtures/lan.env" "${base[@]}" "${optional[@]}"
 
+# A host whose ngrok authtoken is not set (no secret, or the settings page's placeholder): install.sh sets
+# EMQX_NGROK_AUTH=absent and the unit gets no Secret= line, so ngrok.sh waits for a token.
+EMQX_NGROK_AUTH=absent run_variant ngrok-without-token "$EXAMPLE_ENV" "${base[@]}" "${optional[@]}"
+
 check() { # check <description> <command...>
   if "${@:2}"; then echo "ok   $1"; else echo "FAIL $1"; failures=$((failures + 1)); fi
 }
 has_line() { grep -qxF -- "$3" "$WORK/$1/out/$2"; }
+no_secret_line() { ! grep -q '^Secret=' "$WORK/$1/out/$2"; }
 
 check "example publishes MQTT on 127.0.0.1" has_line example emqx.container 'PublishPort=127.0.0.1:1883:1883'
 check "example publishes the dashboard on 127.0.0.1" has_line example emqx.container 'PublishPort=127.0.0.1:18083:18083'
@@ -19,6 +24,9 @@ check "ngrok uses the broker network namespace" has_line example+optional emqx-n
 check "ngrok runs behind the credential guard" has_line example+optional emqx-ngrok.container 'Exec=/opt/woow/ngrok-guard.sh'
 check "ngrok with a reserved address" has_line lan+ngrok emqx-ngrok.container \
   'Environment=NGROK_REMOTE_ADDR=1.tcp.ngrok.io:12345'
+check "ngrok reads a set authtoken from its secret" has_line example+optional emqx-ngrok.container \
+  'Secret=woow-emqx-ngrok-authtoken,type=env,target=NGROK_AUTHTOKEN'
+check "ngrok without an authtoken gets no Secret= line" no_secret_line ngrok-without-token emqx-ngrok.container
 check "base.hocon declares the built-in-db authenticator (anonymous off)" \
   grep -qE '^[[:space:]]*backend = built_in_database' "$REPO/config/base.hocon"
 check "no unit or config sets the EMQX 4 allow-anonymous variable" \

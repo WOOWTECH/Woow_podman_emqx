@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Cockpit settings page (protocol v2, aligned with the Home Assistant add-on and PaaS): `config/settings.json`, the
+  shared engine `scripts/lib/woow_app_settings.py` 2.0.4 (byte-identical to Woow_cockpit `app-settings/`; version and
+  SHA-256 pinned by the tests) and its stub `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken
+  (podman secret), the reserved ngrok address and log level, plus advanced custom `EMQX_*` variables, publish address
+  and ports. `install.sh` records the checkout in `~/.config/emqx/package-dir`. The ngrok fields only install, remove
+  or restart the tunnel container, which runs behind `config/ngrok-guard.sh` (entry below): the page cannot open the
+  tunnel while EMQX lets clients in without valid MQTT credentials, and custom variables cannot set the tunnel
+  listener (`EMQX_LISTENERS__TCP__NGROK__*`) or authentication (`EMQX_AUTHENTICATION*`).
+- Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored 2.0.4): numbers beyond 2^53 are refused instead of
+  failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and
+  clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is
+  written, and a later failure says exactly what was stored (`partial`), which 重新套用 then applies; 重新套用 asks the
+  run's confirmations again (`{"confirm": true}`). A retry bound to a run ID is checked against that run under the
+  settings lock and new run IDs include random entropy (a legacy unbound retry remains available to old clients).
+  Settings, actions and retries are refused when the systemd state cannot be confirmed, before settings are written
+  or a job starts. The tests' fake podman answers a missing secret with podman's own "no such secret" message.
+- The ngrok authtoken secret is a labelled placeholder (`io.woowtech.placeholder=true`) until a real one is set, and
+  only a real one reaches the tunnel container (it waits with `ngrok authtoken is not set` otherwise). A non-interactive
+  `--with-ngrok` without `NGROK_AUTHTOKEN` now installs the waiting tunnel instead of stopping; a replaced authtoken
+  restarts the tunnel at the next `install.sh` run; backups leave the placeholder out.
 - Hardening of the optional ngrok tunnel: it now opens only while EMQX requires valid MQTT credentials. The tunnel
   listener refuses clients without a username (`enable_authn = quick_deny_anonymous`, set in `quadlet/emqx.container`
   so the env file cannot relax it), and the tunnel container's new `config/ngrok-guard.sh` connects to that listener
