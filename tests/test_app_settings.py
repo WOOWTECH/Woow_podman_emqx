@@ -515,6 +515,35 @@ class Emqx(PackageCase):
         self.assertIn('# no authtoken set: ngrok.sh waits', without)
         self.assertEqual(len(with_token), len(without))
 
+    def test_what_the_page_switches_on_runs_behind_the_ngrok_guard(self):
+        # The ngrok fields only install, remove or restart the tunnel container; config/ngrok-guard.sh (tested by
+        # tests/test_ngrok_guard.py) decides when the tunnel opens. Both renders the page can cause (authtoken set or
+        # not) run the guard against the tcp:ngrok listener of quadlet/emqx.container, and install.sh installs it.
+        shell = Shell(self.temp.name)
+        render = ('ql_env_load "$REPO/config/emqx.env.example"\nRENDER_ARGS=()\nrender_args x\n'
+                  'ql_render "$REPO/quadlet/optional/emqx-ngrok.container" - "$REPO/quadlet/render-vars" - '
+                  '"${RENDER_ARGS[@]}"')
+        broker = (REPO / 'quadlet/emqx.container').read_text(encoding='utf-8')
+        self.assertIn('\nEnvironment="EMQX_LISTENERS__TCP__NGROK__BIND=\\"127.0.0.1:1884\\""\n', broker)
+        for name, env in (('authtoken set', None), ('no authtoken', {'EMQX_NGROK_AUTH': 'absent'})):
+            with self.subTest(name):
+                lines = shell.ok(render, env=env).splitlines()
+                self.assertIn('Exec=/opt/woow/ngrok-guard.sh', lines)
+                self.assertIn('Volume=%h/.config/emqx/ngrok-guard.sh:/opt/woow/ngrok-guard.sh:ro,Z', lines)
+                self.assertIn('Environment=WOOW_NGROK_UPSTREAM=127.0.0.1:1884', lines)
+                unguarded = ('EnvironmentFile=', 'Exec=/opt/woow/ngrok.sh')
+                self.assertFalse([line for line in lines if line.startswith(unguarded)])
+        install = (REPO / 'scripts/install.sh').read_text(encoding='utf-8')
+        self.assertIn('cp -p "$REPO/config/ngrok-guard.sh" ', install)
+        # The settings page cannot relax the tunnel listener through custom variables: every key the broker unit sets
+        # for it is refused (the unit's Environment= lines would also beat the env file).
+        listener = sorted(k for k in unit_environment_keys() if k.startswith('EMQX_LISTENERS__TCP__NGROK__'))
+        self.assertIn('EMQX_LISTENERS__TCP__NGROK__ENABLE_AUTHN', listener)
+        for key in listener:
+            with self.subTest(key):
+                data = self.p.apply({'set': {'env_vars': [{'name': key, 'value': 'false'}]}})
+                self.assertEqual((data['ok'], data.get('code')), (False, 'env-reserved'), data)
+
     def test_install_sh_records_the_package_and_keeps_the_token_secret_consistent(self):
         text = (REPO / 'scripts/install.sh').read_text(encoding='utf-8')
         order = [text.index(word) for word in ('\napp_record_package_dir\n', '\nEMQX_NGROK_AUTH=absent\n',

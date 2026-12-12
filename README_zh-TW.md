@@ -198,9 +198,10 @@ scripts/install.sh --without-ngrok                             # 再次移除通
 需要固定位址時，先在 ngrok dashboard 保留一個，再設定 `WOOW_EMQX_NGROK_REMOTE_ADDR`。WebSocket（8083）
 不經通道，請改用 Cloudflare tunnel。
 
-也可以在 Cockpit 設定頁開啟「對外開放 MQTT（ngrok）」並填入 ngrok Authtoken。通道開啟但還沒有 authtoken 時（例如在
-非互動環境執行 `--with-ngrok` 又沒有 `NGROK_AUTHTOKEN`），通道容器會停著，日誌顯示 `ngrok authtoken is not set`；
-在設定頁填入 authtoken（或帶 `NGROK_AUTHTOKEN` 再執行一次 `install.sh`）後就會開通。
+也可以在 Cockpit 設定頁開啟「對外開放 MQTT（ngrok）」並填入 ngrok Authtoken。設定頁只會安裝、移除或重新啟動通道容器，
+通道何時開通仍由上面的帳密檢查決定。通道開啟但還沒有 authtoken 時（例如在非互動環境執行 `--with-ngrok` 又沒有
+`NGROK_AUTHTOKEN`），通道容器會停著，日誌顯示 `ngrok authtoken is not set`；在設定頁填入 authtoken（或帶
+`NGROK_AUTHTOKEN` 再執行一次 `install.sh`）後通道容器會重新啟動，通過帳密檢查才開通。
 
 ## 升級
 

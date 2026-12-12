@@ -218,10 +218,12 @@ scripts/install.sh --without-ngrok                             # remove the tunn
 For a stable address, reserve one in the ngrok dashboard and set `WOOW_EMQX_NGROK_REMOTE_ADDR`.
 WebSocket (8083) is not tunneled; use the Cloudflare tunnel for that.
 
-The Cockpit settings page can switch the tunnel on and take the ngrok authtoken as well. While the tunnel is on but
-has no authtoken (for example `--with-ngrok` run non-interactively without `NGROK_AUTHTOKEN`), its container waits
-and logs `ngrok authtoken is not set`; it opens once the authtoken is entered on the settings page (or `install.sh`
-runs again with `NGROK_AUTHTOKEN`).
+The Cockpit settings page can switch the tunnel on and take the ngrok authtoken as well. It only installs, removes
+or restarts the tunnel container, so the credential check above still decides when the tunnel opens. While the
+tunnel is on but has no authtoken (for example `--with-ngrok` run non-interactively without `NGROK_AUTHTOKEN`), its
+container waits and logs `ngrok authtoken is not set`; once the authtoken is entered on the settings page (or
+`install.sh` runs again with `NGROK_AUTHTOKEN`) the tunnel container restarts and the tunnel opens when that check
+passes.
 
 ## Upgrade
 

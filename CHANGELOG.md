@@ -6,7 +6,10 @@
   shared engine `scripts/lib/woow_app_settings.py` 2.0.4 (byte-identical to Woow_cockpit `app-settings/`; version and
   SHA-256 pinned by the tests) and its stub `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken
   (podman secret), the reserved ngrok address and log level, plus advanced custom `EMQX_*` variables, publish address
-  and ports. `install.sh` records the checkout in `~/.config/emqx/package-dir`.
+  and ports. `install.sh` records the checkout in `~/.config/emqx/package-dir`. The ngrok fields only install, remove
+  or restart the tunnel container, which runs behind `config/ngrok-guard.sh` (entry below): the page cannot open the
+  tunnel while EMQX lets clients in without valid MQTT credentials, and custom variables cannot set the tunnel
+  listener (`EMQX_LISTENERS__TCP__NGROK__*`) or authentication (`EMQX_AUTHENTICATION*`).
 - Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored 2.0.4): numbers beyond 2^53 are refused instead of
   failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and
   clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is
