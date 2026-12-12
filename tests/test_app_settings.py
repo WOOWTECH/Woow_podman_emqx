@@ -667,6 +667,44 @@ class Emqx(PackageCase):
         self.assertEqual((data['ok'], data.get('code'), data.get('field')), (False, 'env-reserved', 'env_vars'), data)
         self.assert_nothing_written_or_restarted(before)
 
+    def test_names_next_to_the_refused_ones_still_apply(self):
+        # The tests above check what is refused; this one checks where the refusals stop. Each name looks like a
+        # refused one but is neither a setting the package owns nor an Erlang runtime variable: other words that start
+        # with ERL, EPMD or DEBUG; Elixir's options (only the Elixir scripts read them, the image runs the Erlang
+        # release); heart's command (heart starts only with -heart, which neither the image's vm.args nor foreground
+        # mode passes); ordinary process variables; the log directory bin/emqx lets users choose; and a setting of a
+        # default listener next to the refused PROXY_* ones. A broader deny pattern (ERL* for ERL_*, *DEBUG* for
+        # DEBUG, ...) would refuse one of them.
+        entries = [{'name': 'ERLANG_X', 'value': '1'},
+                   {'name': 'EPMD_PORT', 'value': '4369'},
+                   {'name': 'MY_DEBUG', 'value': '1'},
+                   {'name': 'DEBUGGING', 'value': '1'},
+                   {'name': 'ELIXIR_ERL_OPTIONS', 'value': '+fnu'},
+                   {'name': 'HEART_COMMAND', 'value': 'true'},
+                   {'name': 'TZ', 'value': 'Asia/Taipei'},
+                   {'name': 'HTTPS_PROXY', 'value': 'http://proxy.example.invalid:3128'},
+                   {'name': 'EMQX_LOG_DIR', 'value': '/opt/emqx/log'},
+                   {'name': 'EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__MAX_FRAME_SIZE', 'value': '1048576'}]
+        manifest = validated()
+        env_list = next(f for f in manifest['fields'] if f['key'] == 'env_vars')
+        outside = engine.EnvFile.load(ENV_EXAMPLE, 'env').keys_outside_blocks()
+        names = engine.EnvNames(env_list, manifest['reserved'], outside)
+        for entry in entries:
+            with self.subTest(entry['name']):
+                self.assertIsNone(names.refusal(entry['name']))
+        data = self.p.apply({'set': {'env_vars': entries}})
+        self.assertTrue(data['ok'], data)
+        self.assertEqual((data['changes'], data['started'], data['restart']), (['env_vars'], True, ['emqx.service']))
+        text = self.p.env_file.read_text(encoding='utf-8')
+        begin, end = '# BEGIN woow-app-settings env_vars\n', '# END woow-app-settings env_vars\n'
+        block = text[text.index(begin):text.index(end)]
+        self.assertEqual([line for line in block.splitlines() if not line.startswith('#')],
+                         [f'{e["name"]}={e["value"]}' for e in entries])
+        for entry in entries:
+            self.assertEqual(self.p.env_value(entry['name']), entry['value'], entry['name'])
+        self.assertEqual(self.p.status()['state'], 'succeeded')
+        self.assertEqual(self.p.run('get')['values']['env_vars'], entries)
+
     def test_settable_names_below_the_listeners_the_package_does_not_own_still_apply(self):
         entries = [{'name': 'EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS', 'value': '1024'},
                    {'name': 'EMQX_LISTENERS__TCP__DEFAULT__BIND', 'value': '1883'},
