@@ -10,6 +10,12 @@
   or restart the tunnel container, which runs behind `config/ngrok-guard.sh` (entry below): the page cannot open the
   tunnel while EMQX lets clients in without valid MQTT credentials, and custom variables cannot set the tunnel
   listener (`EMQX_LISTENERS__TCP__NGROK__*`) or authentication (`EMQX_AUTHENTICATION*`).
+- Custom variables also refuse the exact parent names of the subtrees they refuse: `EMQX_LISTENERS`,
+  `EMQX_LISTENERS__TCP`, `EMQX_LISTENERS__TCP__NGROK`, `EMQX_LISTENERS__WS`, `EMQX_LISTENERS__WS__ENTRANCE`,
+  `EMQX_LISTENERS__WS__DEFAULT`, `EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET`, `EMQX_NODE` and `EMQX_DASHBOARD`. EMQX reads
+  such a variable as a whole HOCON object, so `EMQX_LISTENERS__TCP__NGROK={...}` could otherwise set the tunnel
+  listener. Deeper names of the listeners the package does not own still pass. The shared engine compares names
+  case-sensitively.
 - Settings engine 2.0.2 to 2.0.4 behaviour (all in the vendored 2.0.4): numbers beyond 2^53 are refused instead of
   failing the settings page; a podman failure shows a secret as unknown (`secret-unknown`) instead of not set, and
   clearing it is refused; apply checks the whole request and every env file it rewrites before the first secret is

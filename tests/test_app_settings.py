@@ -481,6 +481,32 @@ class Emqx(PackageCase):
                                                   {'name': 'EMQX_MQTT__SERVER_KEEPALIVE', 'value': '120s'}]}})
         self.assertTrue(data['ok'], data)
 
+    def test_custom_variables_refuse_the_exact_parents_of_what_they_refuse(self):
+        # EMQX reads EMQX_A__B=<HOCON value> as the whole a.b object, so EMQX_LISTENERS__TCP__NGROK={...} would set
+        # the tunnel listener without any EMQX_LISTENERS__TCP__NGROK__* name: every parent of a refused subtree (a
+        # deny pattern, or a variable quadlet/emqx.container sets) is refused as an exact name too.
+        # The engine compares names case-sensitively (fnmatchcase); refusing other spellings needs an engine change.
+        deny = fields()['env_vars']['deny']
+        sources = [p for p in deny if p.startswith('EMQX_') and '__' in p]
+        sources += [k for k in unit_environment_keys() if k.startswith('EMQX_')]
+        parents = set()
+        for name in sources:
+            parts = name.split('__')
+            parents.update('__'.join(parts[:i]) for i in range(1, len(parts)))
+        self.assertLessEqual({'EMQX_LISTENERS', 'EMQX_LISTENERS__TCP', 'EMQX_LISTENERS__TCP__NGROK',
+                              'EMQX_NODE', 'EMQX_DASHBOARD'}, parents)
+        for name in sorted(parents):
+            with self.subTest(name):
+                data = self.p.apply({'set': {'env_vars': [{'name': name, 'value': '{enable_authn = false}'}]}})
+                self.assertEqual((data['ok'], data.get('code')), (False, 'env-reserved'), data)
+        self.assertEqual(self.p.calls('systemd-run'), [])
+        # Deeper names of listeners the package does not own still pass.
+        data = self.p.apply({'set': {'env_vars': [
+            {'name': 'EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS', 'value': '1024'},
+            {'name': 'EMQX_LISTENERS__WS__DEFAULT__MAX_CONNECTIONS', 'value': '1024'},
+            {'name': 'EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__MQTT_PATH', 'value': '/mqtt'}]}})
+        self.assertTrue(data['ok'], data)
+
     def test_the_installer_accepts_what_the_page_writes(self):
         data = self.p.apply({'set': {key: SAMPLES[key] for key in ('ngrok_enabled', 'ngrok_remote_addr', 'bind',
                                                                   'port_mqtt', 'port_mqtts', 'port_ws', 'port_wss',
