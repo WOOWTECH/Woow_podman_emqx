@@ -25,8 +25,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 # The engine release this package vendors: Woow_cockpit app-settings/VERSIONS. Upgrading the engine = copy
 # woow_app_settings.py and settings-stub.py again and change these lines together.
-ENGINE_VERSION = '2.0.4'
-ENGINE_SHA256 = '496c0dfbe182d2e13b663d3f78d11ef37b161eb131ac05338e9551f75a1d16b5'
+ENGINE_VERSION = '2.0.5'
+ENGINE_SHA256 = 'ee7946dc840730c6807f2173b640c0084dd43b2e8fa00deec69771d0e6ef33d2'
 STUB_SHA256 = '5c7bd0a37490c10aa7caccb4b031130f44470ad69c2fc964aa977aef7e020ee7'
 
 MANIFEST = json.loads((REPO / 'config/settings.json').read_text(encoding='utf-8'))
@@ -438,6 +438,73 @@ def unit_environment_keys():
     return keys | set(re.findall(r'(?m)^Secret=[^,\n]+,type=env,target=([A-Za-z_][A-Za-z0-9_]*)', text))
 
 
+# EMQX reads every EMQX_ variable as a HOCON config path (HOCON_ENV_OVERRIDE_PREFIX of the image's bin/emqx).
+HOCON_PREFIX = 'EMQX_'
+# Names the image's start scripts (bin/emqx and the entrypoint of EMQX 5.8.9) read for the node name, the Erlang cookie
+# and the boot settings, which the unit sets itself: custom variables refuse them as exact names.
+LAUNCHER_ALIASES = ('EMQX_NODE_NAME', 'EMQX_NODE_COOKIE', 'EMQX_NAME', 'EMQX_HOST', 'EMQX_BOOT_CONFIGS')
+# Variables the image's bin/emqx (EMQX 5.8.9), erlexec and escript read for the Erlang VM (its command line, emulator,
+# root, code and boot files, working directory) and the start script's own switches. None of them is an EMQX setting:
+# custom variables refuse them (ERL_* and ESCRIPT_* as patterns, the others as exact names).
+ERLANG_RUNTIME_NAMES = ('ERL_FLAGS', 'ERL_AFLAGS', 'ERL_ZFLAGS', 'ERL_OTP26_FLAGS', 'ERL_LIBS', 'ERL_EPMD_PORT',
+                        'ERL_CRASH_DUMP', 'ERL_INETRC', 'EPMD_ARGS', 'ESCRIPT_EMULATOR', 'ESCRIPT_NAME', 'ROOTDIR',
+                        'RELDIR', 'BINDIR', 'EMU', 'PROGNAME', 'CODE_LOADING_MODE', 'DEBUG', 'IS_ELIXIR',
+                        'EMQX_CONSOLE_FLAVOR', 'BASE_RUNNER_ROOT_DIR', 'EMQX_SSL_DIST_OPTFILE')
+# Names under each EMQX_ deny pattern with a wildcard (whose paths and parents are protected) ...
+SUBTREE_MEMBERS = ('EMQX_NODE__DATA_DIR', 'EMQX_NODE__ROLE', 'EMQX_DASHBOARD__LISTENERS__HTTPS__BIND',
+                   'EMQX_LISTENERS__TCP__NGROK__MAX_CONNECTIONS', 'EMQX_LISTENERS__WS__ENTRANCE__MAX_CONNECTIONS',
+                   'EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__PROXY_ADDRESS_HEADER', 'EMQX_AUTHENTICATION',
+                   'EMQX_AUTHENTICATION__1__ENABLE', 'EMQX_AUTHORIZATION__NO_MATCH', 'EMQX_AUTHORIZATION__SOURCES')
+# ... and names matching the other wildcard patterns (credential words, WOOW_*, NGROK_*, ERL_*, ESCRIPT_*).
+WORD_MEMBERS = ('NGROK_AUTHTOKEN', 'NGROK_REGION', 'WOOW_ANYTHING', 'EMQX_BRIDGE_PASSWORD', 'EMQX_X_PASSWD',
+                'EMQX_X_SECRET', 'EMQX_API_TOKEN', 'EMQX_API_KEY', 'EMQX_LICENSE__KEY', 'ERL_FLAGS', 'ESCRIPT_EMULATOR')
+
+
+def spellings(name):
+    """`name` as typed, then six other spellings of the same setting: lower case, mixed case, every "__" doubled, an
+    empty part right after the EMQX_ prefix (or a leading "__" without it), a trailing "__", and all of them at once.
+    EMQX reads an EMQX_ name after the prefix in any case, split at "__" with the empty parts dropped."""
+    if name.startswith(HOCON_PREFIX):
+        rest = name[len(HOCON_PREFIX):]
+        gap, every = HOCON_PREFIX + '__' + rest, HOCON_PREFIX.lower() + '__' + rest.lower().replace('__', '____') + '__'
+    else:
+        gap, every = '__' + name, '__' + name.lower().replace('__', '____') + '__'
+    mixed = ''.join(char.lower() if index % 2 else char for index, char in enumerate(name))
+    return [name, name.lower(), mixed, name.replace('__', '____'), gap, name + '__', every]
+
+
+def parents(name):
+    """The HOCON parents of an EMQX_ name: EMQX_A__B__C -> EMQX_A, EMQX_A__B."""
+    parts = name.split('__')
+    return {'__'.join(parts[:size]) for size in range(1, len(parts))}
+
+
+def protected_names():
+    """(names, parents): every name the package protects from custom variables (the unit's Environment= and Secret=
+    targets, the page's own env keys, the keys outside the managed block of a fresh env file, the exact deny entries
+    and members of the wildcard ones, the Erlang runtime variables), and the parent paths of the protected EMQX_
+    ones."""
+    manifest = validated()
+    deny = next(f for f in manifest['fields'] if f['key'] == 'env_vars')['deny']
+    exact = {pattern for pattern in deny if not set(pattern) & set('*?')}
+    outside = engine.EnvFile.load(ENV_EXAMPLE, 'env').keys_outside_blocks()
+    paths = unit_environment_keys() | {env for f in manifest['fields'] for env in f['env']}
+    paths |= exact | set(SUBTREE_MEMBERS)
+    # The path of each EMQX_ wildcard pattern before its first part with a wildcard: EMQX_NODE__* -> EMQX_NODE.
+    roots = set()
+    for pattern in deny:
+        if pattern.startswith(HOCON_PREFIX) and set(pattern) & set('*?'):
+            literal = []
+            for part in pattern.split('__'):
+                if set(part) & set('*?'):
+                    break
+                literal.append(part)
+            if literal:
+                roots.add('__'.join(literal))
+    above = roots.union(*(parents(name) for name in paths | roots if name.startswith(HOCON_PREFIX)))
+    return paths | set(outside) | set(WORD_MEMBERS) | set(LAUNCHER_ALIASES) | set(ERLANG_RUNTIME_NAMES), above
+
+
 class Emqx(PackageCase):
     def test_runtime_keys_reach_the_broker_through_the_env_file_and_install_keys_are_installer_knobs(self):
         self.assertEqual(MANIFEST['units'], ['emqx.service'])
@@ -484,8 +551,8 @@ class Emqx(PackageCase):
     def test_custom_variables_refuse_the_exact_parents_of_what_they_refuse(self):
         # EMQX reads EMQX_A__B=<HOCON value> as the whole a.b object, so EMQX_LISTENERS__TCP__NGROK={...} would set
         # the tunnel listener without any EMQX_LISTENERS__TCP__NGROK__* name: every parent of a refused subtree (a
-        # deny pattern, or a variable quadlet/emqx.container sets) is refused as an exact name too.
-        # The engine compares names case-sensitively (fnmatchcase); refusing other spellings needs an engine change.
+        # deny pattern, or a variable quadlet/emqx.container sets) is refused as an exact name too. Other spellings of
+        # these names: test_custom_variables_refuse_every_spelling_of_a_protected_name_and_of_its_parents.
         deny = fields()['env_vars']['deny']
         sources = [p for p in deny if p.startswith('EMQX_') and '__' in p]
         sources += [k for k in unit_environment_keys() if k.startswith('EMQX_')]
@@ -506,6 +573,125 @@ class Emqx(PackageCase):
             {'name': 'EMQX_LISTENERS__WS__DEFAULT__MAX_CONNECTIONS', 'value': '1024'},
             {'name': 'EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__MQTT_PATH', 'value': '/mqtt'}]}})
         self.assertTrue(data['ok'], data)
+
+    def assert_nothing_written_or_restarted(self, env_before):
+        self.assertEqual(self.p.env_file.read_bytes(), env_before[0])
+        self.assertEqual((self.p.env_file.stat().st_ino, self.p.env_file.stat().st_mtime_ns), env_before[1:])
+        self.assertEqual(self.p.calls('systemd-run'), [])
+        self.assertEqual(self.p.restarts(), [])
+        self.assertEqual(self.p.script_calls(), [])
+        self.assertEqual([c for c in self.p.calls('podman') if c['argv'][:2] == ['secret', 'create']], [])
+        for name in ('settings-apply.json', 'settings-request.json'):
+            self.assertFalse((self.p.state / name).exists(), name)
+
+    def env_snapshot(self):
+        return self.p.env_file.read_bytes(), self.p.env_file.stat().st_ino, self.p.env_file.stat().st_mtime_ns
+
+    def test_custom_variables_refuse_every_spelling_of_a_protected_name_and_of_its_parents(self):
+        # The engine reads custom variables with the manifest's hocon_prefix the way EMQX does: a name with another
+        # case or other "__" runs is the same setting, and so is a parent path (it can carry a whole HOCON object).
+        field = fields()['env_vars']
+        self.assertEqual(field['hocon_prefix'], HOCON_PREFIX)
+        for f in validated()['fields']:
+            if f['apply'] == 'runtime':
+                self.assertTrue(all(env.startswith(HOCON_PREFIX) for env in f['env']), f['key'])
+        deny = field['deny']
+        for pattern in deny:  # the samples above cover every wildcard pattern of the deny list
+            if set(pattern) & set('*?'):
+                glob = ''.join('.*' if c == '*' else '.' if c == '?' else re.escape(c) for c in pattern)
+                self.assertTrue([m for m in SUBTREE_MEMBERS + WORD_MEMBERS if re.fullmatch(glob, m)], pattern)
+        names, above = protected_names()
+        self.assertLessEqual({'EMQX_NODE__NAME', 'EMQX_NODE__COOKIE', 'EMQX_LOG__CONSOLE__LEVEL',
+                              'EMQX_LISTENERS__TCP__NGROK__ENABLE_AUTHN', 'EMQX_DASHBOARD__DEFAULT_PASSWORD',
+                              'WOOW_EMQX_BIND', *LAUNCHER_ALIASES}, names)
+        self.assertLessEqual({'EMQX_NODE', 'EMQX_DASHBOARD', 'EMQX_DASHBOARD__LISTENERS', 'EMQX_LISTENERS',
+                              'EMQX_LISTENERS__TCP', 'EMQX_LISTENERS__TCP__NGROK', 'EMQX_LISTENERS__WS',
+                              'EMQX_LISTENERS__WS__ENTRANCE', 'EMQX_LISTENERS__WS__DEFAULT',
+                              'EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET', 'EMQX_LOG', 'EMQX_LOG__CONSOLE'}, above)
+        # Every spelling of every one of them, through the engine with the keys apply passes it.
+        manifest = validated()
+        env_list = next(f for f in manifest['fields'] if f['key'] == 'env_vars')
+        outside = engine.EnvFile.load(ENV_EXAMPLE, 'env').keys_outside_blocks()
+        for name in sorted(names | above):
+            for spelling in dict.fromkeys(spellings(name)):
+                with self.subTest(name=name, spelling=spelling):
+                    with self.assertRaises(engine.Refusal) as refused:
+                        engine.normalize(env_list, [{'name': spelling, 'value': '{enable = false}'}],
+                                         reserved=manifest['reserved'], outside=outside)
+                    self.assertEqual((refused.exception.code, refused.exception.field), ('env-reserved', 'env_vars'))
+        # Each one once more through scripts/settings.py apply, in one of its other spellings: refused, and the env
+        # file, the units, the installer and the secrets are left as they were.
+        before = self.env_snapshot()
+        for index, name in enumerate(sorted(names | above)):
+            spelling = spellings(name)[1 + index % 6]
+            with self.subTest(apply=spelling):
+                data = self.p.apply({'set': {'env_vars': [{'name': spelling, 'value': '{enable = false}'}]}})
+                self.assertEqual((data['ok'], data.get('code'), data.get('field')), (False, 'env-reserved', 'env_vars'))
+        self.assert_nothing_written_or_restarted(before)
+
+    def test_custom_variables_refuse_the_start_script_names_of_node_settings(self):
+        deny = fields()['env_vars']['deny']
+        self.assertLessEqual(set(LAUNCHER_ALIASES), set(deny))  # listed as exact names, not refused by chance
+        self.assertLessEqual({'EMQX_NODE__NAME', 'EMQX_NODE__COOKIE'}, unit_environment_keys())
+        before = self.env_snapshot()
+        for name in LAUNCHER_ALIASES:
+            with self.subTest(name):
+                data = self.p.apply({'set': {'env_vars': [{'name': name, 'value': 'emqx@example.invalid'}]}})
+                self.assertEqual((data['ok'], data.get('code')), (False, 'env-reserved'), data)
+                self.assertIn(name, data['error'])
+        self.assert_nothing_written_or_restarted(before)
+
+    def test_custom_variables_refuse_the_erlang_runtime_variables(self):
+        # The deny list names them (ERL_* and ESCRIPT_* as patterns, the others as exact names), so the engine refuses
+        # each one as typed, and apply writes nothing. Their other spellings:
+        # test_custom_variables_refuse_every_spelling_of_a_protected_name_and_of_its_parents.
+        deny = fields()['env_vars']['deny']
+        self.assertLessEqual({'ERL_*', 'ESCRIPT_*'}, set(deny))
+        self.assertLessEqual({name for name in ERLANG_RUNTIME_NAMES if not name.startswith(('ERL_', 'ESCRIPT_'))},
+                             set(deny))
+        manifest = validated()
+        env_list = next(f for f in manifest['fields'] if f['key'] == 'env_vars')
+        outside = engine.EnvFile.load(ENV_EXAMPLE, 'env').keys_outside_blocks()
+        names = engine.EnvNames(env_list, manifest['reserved'], outside)
+        before = self.env_snapshot()
+        for name in ERLANG_RUNTIME_NAMES:
+            with self.subTest(name):
+                self.assertEqual(names.refusal(name), 'listed')
+                data = self.p.apply({'set': {'env_vars': [{'name': name, 'value': 'x'}]}})
+                self.assertEqual((data['ok'], data.get('code'), data.get('field')), (False, 'env-reserved', 'env_vars'),
+                                 data)
+                self.assertIn(name, data['error'])
+        # Next to a name that may be set, the whole list is refused.
+        data = self.p.apply({'set': {'env_vars': [{'name': 'EMQX_MQTT__MAX_PACKET_SIZE', 'value': '2MB'},
+                                                  {'name': 'ERL_FLAGS', 'value': 'x'}]}})
+        self.assertEqual((data['ok'], data.get('code'), data.get('field')), (False, 'env-reserved', 'env_vars'), data)
+        self.assert_nothing_written_or_restarted(before)
+
+    def test_settable_names_below_the_listeners_the_package_does_not_own_still_apply(self):
+        entries = [{'name': 'EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS', 'value': '1024'},
+                   {'name': 'EMQX_LISTENERS__TCP__DEFAULT__BIND', 'value': '1883'},
+                   {'name': 'EMQX_LISTENERS__SSL__DEFAULT__BIND', 'value': '8883'},
+                   {'name': 'EMQX_LISTENERS__WS__DEFAULT__BIND', 'value': '8083'},
+                   {'name': 'EMQX_LISTENERS__WS__DEFAULT__MAX_CONNECTIONS', 'value': '1024'},
+                   {'name': 'EMQX_LISTENERS__WS__DEFAULT__WEBSOCKET__MQTT_PATH', 'value': '/mqtt'},
+                   {'name': 'EMQX_LISTENERS__WSS__DEFAULT__ENABLE', 'value': 'false'},
+                   {'name': 'EMQX_LISTENERS__QUIC__DEFAULT__ENABLE', 'value': 'false'},
+                   {'name': 'EMQX_MQTT__MAX_PACKET_SIZE', 'value': '2MB'},
+                   {'name': 'EMQX_LOG__CONSOLE__FORMATTER', 'value': 'json'},
+                   {'name': 'EMQX_LOG__FILE__ENABLE', 'value': 'false'},
+                   {'name': 'HTTPS_PROXY', 'value': 'http://proxy.example.invalid:3128'}]
+        data = self.p.apply({'set': {'env_vars': entries}})
+        self.assertTrue(data['ok'], data)
+        self.assertEqual((data['changes'], data['started'], data['restart']), (['env_vars'], True, ['emqx.service']))
+        text = self.p.env_file.read_text(encoding='utf-8')
+        begin, end = '# BEGIN woow-app-settings env_vars\n', '# END woow-app-settings env_vars\n'
+        block = text[text.index(begin):text.index(end)]
+        self.assertEqual([line for line in block.splitlines() if not line.startswith('#')],
+                         [f'{e["name"]}={e["value"]}' for e in entries])
+        self.assertEqual(len(self.p.calls('systemd-run')), 1)
+        self.assertEqual(self.p.restarts(), [['--user', 'try-restart', 'emqx.service']])
+        self.assertEqual(self.p.status()['state'], 'succeeded')
+        self.assertEqual(self.p.run('get')['values']['env_vars'], entries)
 
     def test_the_installer_accepts_what_the_page_writes(self):
         data = self.p.apply({'set': {key: SAMPLES[key] for key in ('ngrok_enabled', 'ngrok_remote_addr', 'bind',

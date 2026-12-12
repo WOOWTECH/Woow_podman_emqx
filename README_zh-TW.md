@@ -131,6 +131,14 @@ Cockpit 的「工具 → 應用軟體 → EMQX → 設定」改的是同一份 e
 Dashboard 設定），也不能設定結尾為 `PASSWORD`、`PASSWD`、`SECRET`、`TOKEN`、`_KEY` 的名稱；值不能以引號開頭。
 會把上述設定整組蓋掉的上層名稱（`EMQX_NODE`、`EMQX_DASHBOARD`、`EMQX_LISTENERS`、`EMQX_LISTENERS__TCP`、
 `EMQX_LISTENERS__TCP__NGROK`、`EMQX_LISTENERS__WS`，以及其下入口與預設 WebSocket 監聽埠的名稱）也不能設定。
+名稱以 EMQX 讀取的方式比對（設定引擎 2.0.5，`config/settings.json` 的 `"hocon_prefix": "EMQX_"`）：被拒絕的名稱
+換成其他大小寫或不同數量的 `__`，仍是同一個設定，一樣不能設定；套件管理的設定，它的每一層上層路徑也不能設定（例如
+記錄等級上層的 `EMQX_LOG`、`EMQX_LOG__CONSOLE`）。映像的啟動腳本用來讀節點名稱、Erlang cookie 與開機設定的名稱
+（`EMQX_NODE_NAME`、`EMQX_NODE_COOKIE`、`EMQX_NAME`、`EMQX_HOST`、`EMQX_BOOT_CONFIGS`）也不能設定。映像的啟動腳本、
+`erlexec` 與 `escript` 讀取的 Erlang 執行環境變數（`ERL_*`、`EPMD_ARGS`、`ESCRIPT_*`、`ROOTDIR`、`RELDIR`、`BINDIR`、
+`EMU`、`PROGNAME`、`CODE_LOADING_MODE`、`DEBUG`、`IS_ELIXIR`、`EMQX_CONSOLE_FLAVOR`、`BASE_RUNNER_ROOT_DIR`、
+`EMQX_SSL_DIST_OPTFILE`）都不是 EMQX 的設定，同樣不能設定。套件不管理的監聽埠底下的名稱（例如
+`EMQX_LISTENERS__TCP__DEFAULT__MAX_CONNECTIONS`）照常可以設定。
 
 ### Secrets
 
