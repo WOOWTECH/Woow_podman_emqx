@@ -25,8 +25,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 # The engine release this package vendors: Woow_cockpit app-settings/VERSIONS. Upgrading the engine = copy
 # woow_app_settings.py and settings-stub.py again and change these lines together.
-ENGINE_VERSION = '2.0.5'
-ENGINE_SHA256 = 'ee7946dc840730c6807f2173b640c0084dd43b2e8fa00deec69771d0e6ef33d2'
+ENGINE_VERSION = '2.0.7'
+ENGINE_SHA256 = 'df31a3bc955a40f305a5c323d9d5bb94cfd4d73641ae2f12ff4aeaa935d3b530'
 STUB_SHA256 = '5c7bd0a37490c10aa7caccb4b031130f44470ad69c2fc964aa977aef7e020ee7'
 
 MANIFEST = json.loads((REPO / 'config/settings.json').read_text(encoding='utf-8'))
@@ -81,6 +81,11 @@ if tool == 'podman':
     secrets = state.setdefault('secrets', {})  # name -> labels
     if args[:2] == ['secret', 'create']:
         record(stdin=sys.stdin.read())
+        # podman 4.9.3 (Ubuntu 24.04): --replace of a missing secret and a plain create of an existing one both fail
+        if ('--replace' in args) != (args[-2] in secrets):
+            print('Error: deleting secret : : no secret data with ID' if '--replace' in args
+                  else f'Error: {args[-2]}: secret name in use', file=sys.stderr)
+            sys.exit(125)
         secrets[args[-2]] = dict(args[i + 1].split('=', 1) for i, word in enumerate(args) if word == '--label')
         save()
         sys.exit(0)
@@ -304,8 +309,9 @@ class Contract(PackageCase):
                 self.assertEqual(p.restarts(), [['--user', 'try-restart', *data['restart']]] if data['restart'] else [])
                 if field['storage']['kind'] == 'podman_secret':
                     create = [c for c in p.calls('podman') if c['argv'][:2] == ['secret', 'create']]
+                    # no secret yet: engine 2.0.7 leaves out --replace, which podman 4.9.3 refuses for a missing one
                     self.assertEqual([(c['argv'], c['stdin']) for c in create],
-                                     [(['secret', 'create', '--replace', '--label', f'io.woowtech.app={APP}',
+                                     [(['secret', 'create', '--label', f'io.woowtech.app={APP}',
                                         field['storage']['name'], '-'], value)])
                     self.assertEqual(p.run('get')['values'][key], {'set': True})
                     for path in p.state.iterdir():
