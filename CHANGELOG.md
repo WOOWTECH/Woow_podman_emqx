@@ -66,6 +66,15 @@
   leaves the marker `woow-ha-import.json` in the data volume; with the marker those checks print WARN, everything else
   (units, health, ports, entrance, A7-A9) still counts. Without it every `scripts/upgrade.sh` after an import failed the
   smoke test and rolled the upgrade back. `tests/smoke-a4.sh` covers it.
+- `emqx.service` removes leftover `woow-emqx-entrance` and `woow-emqx-ngrok` containers before it starts
+  (`ExecStartPre=/usr/bin/podman rm --ignore --force ...`). Both join the broker's network namespace, and podman refuses
+  to remove a container that others depend on. When a stop never finished (on Ubuntu the user manager gets 5 s at
+  shutdown, while EMQX takes up to 30 s to flush its database), the joiners stayed behind and every later
+  `podman run --replace` of `woow-emqx` exited 125: after the reboot the broker stayed down until someone removed them by
+  hand. A normal stop or restart already stops the joiners first (`PartOf=`/`After=`), so only leftovers are removed;
+  no volume and no other container is touched. Installing the changed unit (`scripts/install.sh` or `scripts/upgrade.sh`)
+  restarts the broker once. `tests/dryrun.local.sh` checks the line, that every container with
+  `Network=container:woow-emqx` is on it, and that the podman 4.9.3 generator keeps it in `emqx.service`.
 
 ## 7.0.0 — 2026-11-11 (BREAKING: MQTT topic authorization)
 

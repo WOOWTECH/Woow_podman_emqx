@@ -70,6 +70,14 @@ NoNewPrivileges=true
 PodmanArgs=--stop-timeout=30
 
 [Service]
+# Remove this stack's leftover namespace joiners before "podman run --replace" of the broker.
+# woow-emqx-entrance and the optional woow-emqx-ngrok join the broker's network
+# (Network=container:woow-emqx), and podman refuses to remove a container that others depend on.
+# A stop that never finished (for example the user manager killed at shutdown) leaves both
+# containers behind, and every later start of this unit then fails with exit 125. A normal stop
+# or restart stops the joiners first (PartOf=/After=), so this removes leftovers only; no volume
+# and no other container is touched.
+ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok
 # A container stopped by systemd is stopped with SIGTERM: an entrypoint that does not
 # trap it exits 143 (128+15), which would leave the unit failed after a clean stop.
 SuccessExitStatus=143

@@ -356,6 +356,7 @@ docs/migration-rehearsal-toypark1234.md   遷移端對端預演的實際輸出
 |---|---|
 | `install.sh` 說有個容器存在且不受管理 | 先停止執行它的東西（compose、手寫的單元），再用印出的 `podman rename`，或把它移除（見遷移）。 |
 | 安裝後 `emqx.service` 立即失敗 | `journalctl --user -u emqx.service -n 100` 與 `podman logs woow-emqx`；埠被占用會顯示在這裡，可用 `ss -tlnp` 查。 |
+| 重開機後 `emqx.service` 一直失敗，日誌出現 `has dependent containers which must be removed before it`（exit 125） | 上次停止沒有做完，留下了 `woow-emqx-entrance` 或 `woow-emqx-ngrok`。目前的單元會在 broker 啟動前先移除它們；較舊的安裝請執行一次 `scripts/upgrade.sh`。Ubuntu 關機時只給使用者的 systemd 5 秒（`/usr/lib/systemd/system/user@.service.d/timeout.conf`），EMQX 最多要 30 秒才能把資料寫完：在 `/etc/systemd/system/user@<uid>.service.d/` 放一個 `TimeoutStopSec=180` 的 drop-in，就有足夠時間。 |
 | 沿用的 volume 無法登入 Dashboard | admin 密碼存在資料 volume 裡；secret 只在空的 volume 上有作用。 |
 | MQTT 客戶端出現 "not authorised" | 匿名存取已關閉。請使用內建資料庫中的使用者（Dashboard > Authentication）。 |
 | 登出或重開機後單元消失 | `loginctl show-user $USER -p Linger` 必須是 `yes`。 |

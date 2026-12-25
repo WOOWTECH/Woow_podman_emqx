@@ -397,6 +397,7 @@ Development checks, all static, no containers: `bash tests/dryrun.sh`,
 |---|---|
 | `install.sh` says a container exists and is not managed | Stop whatever runs it (compose, a hand-written unit), then use the printed `podman rename`, or remove it (see migration). |
 | `emqx.service` fails right after install | `journalctl --user -u emqx.service -n 100` and `podman logs woow-emqx`. A port in use shows up here: check `ss -tlnp`. |
+| After a reboot `emqx.service` keeps failing, and its log says `has dependent containers which must be removed before it` (exit 125) | A stop that never finished left `woow-emqx-entrance` or `woow-emqx-ngrok` behind. Current units remove them before the broker starts; on an older install run `scripts/upgrade.sh` once. On Ubuntu the user manager gets only 5 s to stop at shutdown (`/usr/lib/systemd/system/user@.service.d/timeout.conf`), while EMQX takes up to 30 s to flush its database: a drop-in with `TimeoutStopSec=180` in `/etc/systemd/system/user@<uid>.service.d/` gives it time. |
 | Dashboard login fails on an adopted volume | The admin password lives in the data volume. The secret only matters on an empty volume. |
 | MQTT clients get "not authorised" | Anonymous access is off. Use a user from the built-in database (Dashboard > Authentication). |
 | Units are gone after logout or reboot | `loginctl show-user $USER -p Linger` must say `yes`. |
