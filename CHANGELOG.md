@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Settings engine 2.0.7 (byte-identical to Woow_cockpit `app-settings/`, SHA-256 pinned by the tests): `podman secret
+  create` passes `--replace` only for an existing secret (podman 4.9.3 on Ubuntu 24.04 refuses it for a missing one;
+  EMQX was not affected because `install.sh` creates the authtoken placeholder, but the engine is shared). When the
+  background run of a settings change fails (installer exit code, or a unit that does not come back after its
+  try-restart), the engine puts the changed env keys back to their earlier values and runs the installer, or restarts
+  the units, again with them; the page says 已回退 and offers no 重新套用. A password changed in the same save (the ngrok
+  authtoken) keeps its new value and is named in the message. If the rollback cannot finish, the new values stay and
+  重新套用 applies them. Requires a Cockpit release that binds replays for engine 2.0.7: update Cockpit first.
+
 - Cockpit settings page (protocol v2, aligned with the Home Assistant add-on and PaaS): `config/settings.json`, the
   shared engine `scripts/lib/woow_app_settings.py` 2.0.5 (byte-identical to Woow_cockpit `app-settings/`; version and
   SHA-256 pinned by the tests) and its stub `scripts/settings.py`. Fields: public MQTT through ngrok, the ngrok authtoken
