@@ -27,6 +27,8 @@ while (($#)); do
   esac
   shift
 done
+# tests/smoke.sh's A8 counts the broker's journal from here on, too (the restarts of this upgrade must not log a password).
+started=$(date +%s.%6N)
 ql_preflight "$PODMAN_MIN"
 [[ -f $ENV_FILE ]] || ql_die "$ENV_FILE does not exist: run scripts/install.sh first"
 ql_lock "$APP"
@@ -41,7 +43,7 @@ for container in woow-emqx woow-emqx-entrance woow-emqx-ngrok; do
   podman inspect --format '{{.Name}} {{.ImageName}} {{.Image}}' "$container" >>"$snap/images.txt" 2>/dev/null || true
 done
 
-if "$REPO/scripts/install.sh" --no-smoke && "$REPO/tests/smoke.sh"; then
+if "$REPO/scripts/install.sh" --no-smoke && "$REPO/tests/smoke.sh" --since "$started"; then
   ql_info "upgrade complete (unit snapshot: $snap)"
   exit 0
 fi
