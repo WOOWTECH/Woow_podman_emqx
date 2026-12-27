@@ -74,11 +74,44 @@ for joiner_unit in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.contai
     "$WORK/example/out/emqx.container"
 done
 check "both joiners were found (entrance and ngrok)" test "$joiners" -eq 2
+
+# The listener stop: EMQX 5.8.9 logs the password of a client that authenticates while the broker shuts down, so the
+# unit stops the MQTT listeners first. It is the only ExecStop= of the source unit, "-" (its failure never fails the
+# stop), and bounded: its worst case (timeout plus kill-after) plus podman's stop timeout fits into TimeoutStopSec, so
+# it can never be the command that runs out of time and makes systemd skip the podman rm after it.
+stop_prefix='ExecStop=-/usr/bin/timeout --kill-after='
+stop_order_ok() { # stop_order_ok <generated emqx.service>: exactly two ExecStop= lines, the listener stop first
+  local -a s
+  mapfile -t s < <(grep '^ExecStop=' "$1")
+  ((${#s[@]} == 2)) && [[ ${s[0]} == "$stop_prefix"* && ${s[1]} == 'ExecStop=/usr/bin/podman rm -v -f -i --cidfile=%t/%N.cid' ]]
+}
+stop_bound_ok() { # stop_bound_ok <emqx.container>
+  local f=$1 kill_after limit stop_timeout unit_timeout
+  read -r kill_after limit < <(sed -nE 's|^ExecStop=-/usr/bin/timeout --kill-after=([0-9]+) ([0-9]+) /usr/bin/podman exec woow-emqx .*|\1 \2|p' "$f")
+  stop_timeout=$(sed -nE 's/^PodmanArgs=.*--stop-timeout=([0-9]+).*/\1/p' "$f")
+  unit_timeout=$(sed -nE 's/^TimeoutStopSec=([0-9]+)$/\1/p' "$f")
+  echo "listener stop at most ${limit:-?} + ${kill_after:-?} s, podman stop timeout ${stop_timeout:-?} s, TimeoutStopSec=${unit_timeout:-?}"
+  [[ -n $kill_after && -n $limit && -n $stop_timeout && -n $unit_timeout ]] \
+    && ((limit + kill_after + stop_timeout <= unit_timeout && unit_timeout <= 180))
+}
+one_stop_line() { [[ $(grep -c '^ExecStop=' "$1") == 1 ]] && grep -q "^$stop_prefix" "$1"; }
+check "emqx.container has exactly one ExecStop=: the listener stop, ignored when it fails" \
+  one_stop_line "$WORK/example/out/emqx.container"
+check "the listener stop calls emqx_listeners:stop_listener/1 for every running listener" \
+  grep -qF 'emqx eval "[{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <- emqx_listeners:list()]."' \
+  "$WORK/example/out/emqx.container"
+check "the listener stop and podman's stop timeout fit into TimeoutStopSec (and the 180 s shutdown budget)" \
+  stop_bound_ok "$WORK/example/out/emqx.container"
+
 # The podman 4.9.3 generator keeps the line in the unit it writes, next to the --replace it protects.
 if ql_dryrun "$WORK/example/out" --verify --keep "$WORK/example/gen" >/dev/null 2>&1; then
   check "the generated emqx.service runs the cleanup" grep -qxF -- "$prestart_line" "$WORK/example/gen/emqx.service"
   check "the generated emqx.service still starts the broker with --replace" \
     grep -qE '^ExecStart=/usr/bin/podman run .*--replace' "$WORK/example/gen/emqx.service"
+  # The listener stop (see above) must run before the generator's own stop: systemd runs ExecStop= lines in
+  # order, and the podman 4.9.3 generator appends its podman rm after the lines of the unit's [Service] section.
+  check "the generated emqx.service stops the listeners first, then removes the container (ExecStop= order)" \
+    stop_order_ok "$WORK/example/gen/emqx.service"
 else
   echo "FAIL the example variant could not be generated again for the unit checks"
   failures=$((failures + 1))

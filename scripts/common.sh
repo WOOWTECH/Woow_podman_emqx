@@ -205,6 +205,23 @@ app_wait_healthy() {
   ql_wait_container_healthy "$1" "$2" || ql_die "$1 did not become healthy; see: journalctl --user -u $3 -n 100"
 }
 
+# app_stop_listeners: stop the broker's MQTT listeners now, before something stops or replaces the broker, so that no
+# client can log in while it shuts down (EMQX 5.8.9 logs the password of a client that authenticates during its
+# shutdown). quadlet/emqx.container makes the same call first in its stop path (ExecStop=); this is for restarts under
+# units that may not have it, such as the rollback of scripts/upgrade.sh to the saved units. Runtime only: the
+# configuration keeps every listener enabled and the next start opens them again. Bounded like the unit's line (20 s,
+# then SIGKILL after 5 s more) and never fatal: a broker that does not answer is stopped by its unit as before.
+EMQX_STOP_LISTENERS_EVAL='[{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <- emqx_listeners:list()].'
+app_stop_listeners() {
+  [[ $(podman container inspect --format '{{.State.Running}}' woow-emqx 2>/dev/null) == true ]] || return 0
+  if timeout --kill-after=5 20 podman exec woow-emqx /opt/emqx/bin/emqx eval "$EMQX_STOP_LISTENERS_EVAL" >/dev/null 2>&1; then
+    ql_info "stopped the MQTT listeners of woow-emqx first: no client can log in while it restarts"
+  else
+    ql_warn "could not stop the MQTT listeners of woow-emqx first (continuing with the restart)"
+  fi
+  return 0
+}
+
 # After `podman system reset`, the generated one-shot units can still be
 # active although Podman has lost their resources. Recreate only those missing.
 app_reconcile_resources() {

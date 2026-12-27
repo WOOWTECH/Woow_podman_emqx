@@ -50,6 +50,8 @@ ql_warn "upgrade failed; rolling back to the units saved in $snap/units"
 app_snapshot_restore "$snap/units" || ql_die "rollback failed: no usable snapshot. Inspect $snap and journalctl --user -u emqx.service"
 units=(emqx.service emqx-entrance.service)
 [[ -f $HOME/.config/containers/systemd/emqx-ngrok.container ]] && units+=(emqx-ngrok.service)
+# The saved units can predate the listener stop in emqx.service's stop path: stop the listeners here first.
+app_stop_listeners
 systemctl --user restart "${units[@]}" || true
 if ql_wait_container_healthy woow-emqx 180 && "$REPO/tests/smoke.sh" --quick; then
   ql_die "upgrade failed and was rolled back; the previous version is running again"

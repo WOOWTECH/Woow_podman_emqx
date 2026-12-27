@@ -40,6 +40,11 @@ jobs:
       - name: smoke.sh A4 (--keep-dashboard-password / --skip-dashboard-login)
         run: tests/smoke-a4.sh
 
+      # tests/stop-listeners.sh drives scripts/common.sh app_stop_listeners (the listener stop before upgrade.sh's
+      # rollback restarts the saved units) against a podman stand-in: the unit's ExecStop= call, bounded, never fatal.
+      - name: Listener stop before the broker stops (bounded, never fatal)
+        run: tests/stop-listeners.sh
+
   ngrok-guard:
     runs-on: ubuntu-24.04
     steps:
