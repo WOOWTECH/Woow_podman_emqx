@@ -17,6 +17,11 @@ throwaway GitHub-hosted runner (.github/workflows/stop-path-e2e.yml). Standard l
                                 the authentication hook, the listener stops of the unit, the stop durations, and the
                                 accepted probe logins by window (stopping, starting, elsewhere); counts only
   expect --file F --label L --key K --op OP --value N   compare a recorded count (eq, le, ge, gt)
+  clients-back --file F --after T   every package client (6 that churn, 2 that hold) logged in after T
+  dashboard --dir D --url U     log in to the dashboard API as admin with the generated password (HTTP 200, a token)
+  retain-set / retain-check     publish a retained QoS 1 message as the package user / read it back with a new client
+  session-create / session-publish / session-check   a persistent session (clean session off, QoS 1 subscription),
+                                a QoS 1 message queued for it while it is offline, and whether it is still there
   rec / gate                    record a check / fail when a phase has a failed check
   scrub --dir D --private P     replace every generated value (each line of a multi-line one) in the files of D
   summary --res D               summary.json and the job summary
@@ -24,8 +29,10 @@ throwaway GitHub-hosted runner (.github/workflows/stop-path-e2e.yml). Standard l
 Nothing secret is printed: values are compared in-process, only counts leave this script.
 """
 import argparse
+import contextlib
 import json
 import os
+import re
 import secrets
 import socket
 import statistics
@@ -34,6 +41,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ALNUM = string.ascii_letters + string.digits
@@ -48,6 +57,11 @@ MSG_STOPPING = 'de5b426a63be47a7b6ac3eaac82e2f6f'
 MSG_STOPPED = '9d1aaa27d60140bd96365438aad20286'
 UNIT_DESCRIPTION = 'Woow EMQX MQTT broker'
 PROBES = ('wrong-password', 'anonymous')
+# what EMQX prints when it starts an MQTT listener (the dashboard's http:dashboard listener is not one)
+MQTT_LISTENER_STARTED = re.compile(r'^Listener (tcp|ssl|ws|wss|quic):\S+ on .* started\.$')
+# what config/listener-gate.sh prints (emqx.service's ExecStartPost=)
+GATE_OPENED = 'listener-gate: authentication and authorization are ready: opened the MQTT listeners'
+GATE_ERROR = 'listener-gate: ERROR:'
 ACCEPTED_AT_CAP = 5000
 
 
@@ -122,10 +136,10 @@ def remaining_length(n):
             return bytes(out)
 
 
-def connect_packet(client_id, user=None, password=None, keepalive=30):
+def connect_packet(client_id, user=None, password=None, keepalive=30, clean=True):
     def s(b):
         return len(b).to_bytes(2, 'big') + b
-    flags = 0x02  # clean session
+    flags = 0x02 if clean else 0x00  # clean session
     payload = s(client_id.encode())
     if user is not None:
         flags |= 0x80
@@ -156,6 +170,113 @@ def read_connack(sock):
     if pkt[0] != 0x20 or pkt[1] != 0x02:
         raise ConnectionError('not a CONNACK')
     return pkt[3]
+
+
+def mqtt_str(text):
+    b = text.encode()
+    return len(b).to_bytes(2, 'big') + b
+
+
+def publish_packet(topic, payload, pid, retain=False):
+    """PUBLISH at QoS 1."""
+    body = mqtt_str(topic) + pid.to_bytes(2, 'big') + payload.encode()
+    return bytes([0x32 | (0x01 if retain else 0x00)]) + remaining_length(len(body)) + body
+
+
+def subscribe_packet(topic, pid):
+    """SUBSCRIBE to one topic at QoS 1."""
+    body = pid.to_bytes(2, 'big') + mqtt_str(topic) + bytes([1])
+    return bytes([0x82]) + remaining_length(len(body)) + body
+
+
+def read_packet(sock):
+    """One MQTT packet: (first byte, body)."""
+    head = recv_exact(sock, 1)[0]
+    mult, length = 1, 0
+    while True:
+        b = recv_exact(sock, 1)[0]
+        length += (b & 0x7F) * mult
+        mult *= 128
+        if not b & 0x80:
+            break
+    return head, (recv_exact(sock, length) if length else b'')
+
+
+def parse_publish(head, body):
+    qos = (head >> 1) & 0x03
+    n = int.from_bytes(body[:2], 'big')
+    i, pid = 2 + n, None
+    if qos:
+        pid = int.from_bytes(body[i:i + 2], 'big')
+        i += 2
+    return {'topic': body[2:2 + n].decode('utf-8', 'replace'), 'qos': qos, 'retain': bool(head & 0x01), 'pid': pid,
+            'payload': body[i:].decode('utf-8', 'replace')}
+
+
+class MqttSession:
+    """One MQTT 3.1.1 connection of the package user (QoS 1): connect, subscribe, publish, wait for a message."""
+
+    def __init__(self, host, port, client_id, user, password, clean=True, timeout=10):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.sock.sendall(connect_packet(client_id, user, password, clean=clean))
+        pkt = recv_exact(self.sock, 4)
+        if pkt[0] != 0x20 or pkt[1] != 0x02:
+            raise ConnectionError('not a CONNACK')
+        if pkt[3] != 0:
+            self.sock.close()
+            raise ConnectionError(f'CONNACK return code {pkt[3]}')
+        self.session_present = bool(pkt[2] & 0x01)
+        self.pid, self.messages = 0, []
+
+    def _next(self):
+        self.pid = self.pid % 65535 + 1
+        return self.pid
+
+    def _until(self, want, deadline):
+        """Read packets until want(head, body) is true or the deadline passes; keep (and acknowledge) every PUBLISH."""
+        while time.time() < deadline:
+            self.sock.settimeout(max(0.05, deadline - time.time()))
+            try:
+                head, body = read_packet(self.sock)
+            except socket.timeout:
+                return None
+            if head & 0xF0 == 0x30:
+                msg = parse_publish(head, body)
+                self.messages.append(msg)
+                if msg['qos'] == 1:
+                    self.sock.sendall(bytes([0x40, 0x02]) + msg['pid'].to_bytes(2, 'big'))
+            if want(head, body):
+                return head, body
+        return None
+
+    def subscribe(self, topic, wait=10):
+        pid = self._next()
+        self.sock.sendall(subscribe_packet(topic, pid))
+        got = self._until(lambda h, b: h == 0x90 and int.from_bytes(b[:2], 'big') == pid, time.time() + wait)
+        if got is None:
+            raise ConnectionError('no SUBACK')
+        if got[1][2] == 0x80:
+            raise ConnectionError('subscription refused')
+
+    def publish(self, topic, payload, retain=False, wait=10):
+        pid = self._next()
+        self.sock.sendall(publish_packet(topic, payload, pid, retain))
+        if self._until(lambda h, b: h == 0x40 and int.from_bytes(b[:2], 'big') == pid, time.time() + wait) is None:
+            raise ConnectionError('no PUBACK')
+
+    def wait_message(self, topic, wait, payload=None):
+        """The first message on the topic (with that payload, when given; one already received counts), or None."""
+        def found():
+            return next((m for m in self.messages if m['topic'] == topic and payload in (None, m['payload'])), None)
+        if found() is None:
+            self._until(lambda h, b: found() is not None, time.time() + wait)
+        return found()
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.sendall(DISCONNECT)
+        self.sock.close()
 
 
 class Fleet:
@@ -289,11 +410,101 @@ def cmd_status(a):
 
 
 def cmd_gap(a):
-    best = 0.0
+    """The longest gap between two logins of the package clients that overlaps [from, to]: its length, or with
+    --start the moment it began (the last login before it; nothing when there is no such gap)."""
+    best, began = 0.0, None
     for start, end in load_status(a.file).get('gaps', []):
-        if start <= a.to and end >= a.frm:
-            best = max(best, end - start)
-    print(f'{best:.2f}')
+        if start <= a.to and end >= a.frm and end - start > best:
+            best, began = end - start, start
+    if a.start:
+        print('' if began is None else f'{began:.3f}')
+    else:
+        print(f'{best:.2f}')
+
+
+def cmd_clients_back(a):
+    pkg = [c for c in load_status(a.file)['clients'] if c['kind'] in ('churn', 'hold')]
+    back = [c for c in pkg if c['last_ok'] is not None and c['last_ok'] > a.after]
+    late = ', '.join(c['id'] for c in pkg if c not in back)
+    print(f'{len(back)} of {len(pkg)} package clients logged in after {a.after}' + (f' (not yet: {late})' if late else ''))
+    sys.exit(0 if pkg and len(back) == len(pkg) else 1)
+
+
+# ---- dashboard, retained messages, persistent sessions -----------------------------------------------------------
+def cmd_dashboard(a):
+    """Log in to the dashboard API as admin with the generated password; prints the HTTP status, never the token."""
+    data = json.dumps({'username': 'admin', 'password': read_private(Path(a.dir) / 'dashboard-password')}).encode()
+    req = urllib.request.Request(a.url.rstrip('/') + '/api/v5/login', data=data, method='POST',
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            status, token = r.status, bool(json.loads(r.read() or b'{}').get('token'))
+    except urllib.error.HTTPError as err:
+        status, token = err.code, False
+    except (OSError, ValueError) as err:
+        print(f'dashboard login as admin failed: {type(err).__name__}')
+        sys.exit(1)
+    print(f'dashboard login as admin: HTTP {status}, token {"received" if token else "missing"}')
+    sys.exit(0 if status == 200 and token else 1)
+
+
+def mqtt_session(a, client_id, clean=True):
+    return MqttSession(a.host, a.port, client_id, a.user, read_private(Path(a.dir) / 'mqtt-password'), clean=clean)
+
+
+def cmd_retain_set(a):
+    s = mqtt_session(a, 'e2e-retain-set')
+    try:
+        s.publish(a.topic, a.payload, retain=True)
+    finally:
+        s.close()
+    print(f'retained message published on {a.topic}')
+
+
+def cmd_retain_check(a):
+    s = mqtt_session(a, 'e2e-retain-check')
+    try:
+        s.subscribe(a.topic)
+        msg = s.wait_message(a.topic, a.wait)
+    finally:
+        s.close()
+    if msg is None:
+        print(f'no retained message on {a.topic} within {a.wait} s')
+        sys.exit(1)
+    ok = msg['retain'] and msg['payload'] == a.payload
+    print(f'retained message on {a.topic}: {"intact" if ok else "changed"} (retain flag {msg["retain"]})')
+    sys.exit(0 if ok else 1)
+
+
+def cmd_session_create(a):
+    s = mqtt_session(a, a.client_id, clean=False)
+    try:
+        s.subscribe(a.topic)
+    finally:
+        s.close()
+    print(f'persistent session {a.client_id} subscribed to {a.topic} (QoS 1), now offline')
+
+
+def cmd_session_publish(a):
+    s = mqtt_session(a, 'e2e-session-publish')
+    try:
+        s.publish(a.topic, a.payload)
+    finally:
+        s.close()
+    print(f'QoS 1 message published on {a.topic} for the offline session')
+
+
+def cmd_session_check(a):
+    s = mqtt_session(a, a.client_id, clean=False)
+    try:
+        present = s.session_present
+        msg = s.wait_message(a.topic, a.wait, a.payload)
+    finally:
+        s.close()
+    delivered = msg is not None and msg['payload'] == a.payload
+    print(f'persistent session {a.client_id}: session present {"yes" if present else "no"}, the queued message '
+          f'{"delivered" if delivered else "not delivered"}')
+    sys.exit(0 if present and delivered else 1)
 
 
 # ---- counting ----------------------------------------------------------------------------------------------------
@@ -351,9 +562,10 @@ def stop_timings(entries):
 
 def windows(entries):
     """Stop windows (systemd's Stopping .. Stopped of emqx.service) and start windows (the first 'Listener ... started.'
-    of a broker run .. its 'is running now!', printed once every application is up) as [start_us, end_us] lists. A
-    listener started again while the broker is up (after its 'is running now!' and before the unit stops or starts
-    again, as when scripts/common.sh app_listeners_back reopens them) is no boot and opens no start window."""
+    of an MQTT listener in a broker run .. its 'is running now!', printed once every application is up) as
+    [start_us, end_us] lists. A listener started again while the broker is up (after its 'is running now!' and before
+    the unit stops or starts again, as when scripts/common.sh app_listeners_back reopens them, or the start gate opens
+    them) is no boot and opens no start window; neither does the dashboard's listener (http:dashboard)."""
     stops, starts, stop_at, start_at, up = [], [], None, None, False
     for e in entries:
         msg = e['msg']
@@ -364,7 +576,7 @@ def windows(entries):
             stop_at = None
         elif e['id'] == MSG_STARTING or (msg.startswith('Starting ') and UNIT_DESCRIPTION in msg):
             up = False
-        elif start_at is None and not up and msg.startswith('Listener ') and msg.rstrip().endswith(' started.'):
+        elif start_at is None and not up and MQTT_LISTENER_STARTED.match(msg.rstrip()):
             start_at = e['t']
         elif 'is running now!' in msg:
             if start_at is not None:
@@ -413,6 +625,20 @@ def count(entries, log_lines, values, since_us=0, accepted_at=()):
     res['start_window_s_max'] = max(sw) if sw else None
     for key, n in classify(accepted_at, stops, starts, since_us).items():
         res[f'probe_accepted_{key}'] = n
+    res['probe_accepted_total'] = sum(1 for t in accepted_at if int(t * 1e6) >= since_us)
+    # the start gate: how often it opened the listeners or failed, and how long after 'is running now!' it opened them
+    res['mqtt_listener_starts'] = sum(1 for e in window if MQTT_LISTENER_STARTED.match(e['msg'].rstrip()))
+    res['gate_opens'] = sum(1 for e in window if e['msg'].startswith(GATE_OPENED))
+    res['gate_errors'] = sum(1 for e in window if e['msg'].startswith(GATE_ERROR))
+    after, up_at = [], None
+    for e in window:
+        if 'is running now!' in e['msg']:
+            up_at = e['t']
+        elif e['msg'].startswith(GATE_OPENED) and up_at is not None:
+            after.append(round((e['t'] - up_at) / 1e6, 2))
+            up_at = None
+    res['gate_open_after_s_median'] = round(statistics.median(after), 2) if after else None
+    res['gate_open_after_s_max'] = max(after) if after else None
     return res
 
 
@@ -442,7 +668,9 @@ def cmd_count(a):
           f'open before every application is up: median {res["start_window_s_median"]} s, max '
           f'{res["start_window_s_max"]} s); logins that must fail but were accepted: {res["probe_accepted_in_stops"]} '
           f'while the broker stopped, {res["probe_accepted_in_starts"]} while it started, '
-          f'{res["probe_accepted_elsewhere"]} elsewhere; journald suppressed {a.suppressed} message(s)')
+          f'{res["probe_accepted_elsewhere"]} elsewhere ({res["probe_accepted_total"]} in all); start gate: opened '
+          f'{res["gate_opens"]} time(s) (median {res["gate_open_after_s_median"]} s, max {res["gate_open_after_s_max"]} s '
+          f'after \'is running now!\'), failed {res["gate_errors"]} time(s); journald suppressed {a.suppressed} message(s)')
 
 
 def cmd_expect(a):
@@ -455,6 +683,19 @@ def cmd_expect(a):
                               'gt': got > a.value}[a.op]
     print(f'{a.label}: {a.key} = {got} (want {a.op} {a.value})')
     sys.exit(0 if ok else 1)
+
+
+def cmd_balance(a):
+    """Every stop of the unit in the count was followed by a start that either opened the MQTT listeners while the
+    broker booted (a unit without the start gate: a start window) or through the start gate; the gate never failed."""
+    rows = [r for r in load_jsonl(a.file) if r['label'] == a.label]
+    if not rows:
+        print(f'no count labelled {a.label}')
+        sys.exit(1)
+    c = rows[-1]
+    print(f'{a.label}: {c["stops"]} stops = {c["starts"]} starts with the listeners open while booting + '
+          f'{c["gate_opens"]} opened by the start gate; the start gate failed {c["gate_errors"]} time(s)')
+    sys.exit(0 if c['stops'] == c['starts'] + c['gate_opens'] and c['gate_errors'] == 0 else 1)
 
 
 # ---- checks ------------------------------------------------------------------------------------------------------
@@ -537,15 +778,17 @@ def cmd_summary(a):
           f'{summary["failed"]} failed ({summary["info_records"]} info record(s) besides, not counted as checks).', '',
           '| count | since | MQTT password | wrong password (probe) | dashboard password | node cookie | hook crash lines '
           '| listener stops by the unit | stops | listener stop median s | stop median s | probe logins accepted: '
-          'stopping / starting / elsewhere | journald suppressed |',
-          '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+          'stopping / starting / elsewhere | boots with listeners before ready | gate opens / errors | journald '
+          'suppressed |',
+          '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for c in counts:
         md.append(f'| {c["label"]} | {c["since"] or "start"} | {c.get("journal_mqtt-password")} | '
                   f'{c.get("journal_wrong-password")} | {c.get("journal_dashboard-password")} | '
                   f'{c.get("journal_node-cookie")} | {c["authn_crash_lines"]} | {c["listener_stops_by_the_unit"]} | '
                   f'{c["stops"]} | {c["listener_stop_s_median"]} | {c["stop_s_median"]} | '
                   f'{c.get("probe_accepted_in_stops")} / {c.get("probe_accepted_in_starts")} / '
-                  f'{c.get("probe_accepted_elsewhere")} | {c["journald_suppressed"]} |')
+                  f'{c.get("probe_accepted_elsewhere")} | {c.get("starts")} | {c.get("gate_opens")} / '
+                  f'{c.get("gate_errors")} | {c["journald_suppressed"]} |')
     md += ['', 'Journal entries of emqx.service that hold the generated value, counted in-process. Probe logins '
            'accepted: logins with a wrong password or without credentials that the broker accepted, by when.']
     if restarts:
@@ -588,7 +831,34 @@ def main(argv=None):
     p.add_argument('--file', required=True)
     p.add_argument('--from', dest='frm', type=float, required=True)
     p.add_argument('--to', type=float, required=True)
+    p.add_argument('--start', action='store_true')
     p.set_defaults(f=cmd_gap)
+    p = sub.add_parser('balance')
+    p.add_argument('--file', required=True)
+    p.add_argument('--label', required=True)
+    p.set_defaults(f=cmd_balance)
+    p = sub.add_parser('clients-back')
+    p.add_argument('--file', required=True)
+    p.add_argument('--after', type=float, required=True)
+    p.set_defaults(f=cmd_clients_back)
+    p = sub.add_parser('dashboard')
+    p.add_argument('--dir', required=True)
+    p.add_argument('--url', required=True)
+    p.set_defaults(f=cmd_dashboard)
+    for name, f, extra in (('retain-set', cmd_retain_set, ('topic', 'payload')),
+                           ('retain-check', cmd_retain_check, ('topic', 'payload')),
+                           ('session-create', cmd_session_create, ('client-id', 'topic')),
+                           ('session-publish', cmd_session_publish, ('topic', 'payload')),
+                           ('session-check', cmd_session_check, ('client-id', 'topic', 'payload'))):
+        p = sub.add_parser(name)
+        p.add_argument('--dir', required=True)
+        p.add_argument('--user', required=True)
+        p.add_argument('--host', default='127.0.0.1')
+        p.add_argument('--port', type=int, default=1883)
+        p.add_argument('--wait', type=float, default=5.0)
+        for arg in extra:
+            p.add_argument(f'--{arg}', required=True)
+        p.set_defaults(f=f)
     p = sub.add_parser('count')
     p.add_argument('--label', required=True)
     p.add_argument('--dir', required=True)

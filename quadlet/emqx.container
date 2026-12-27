@@ -10,6 +10,8 @@
 #   * The dashboard admin password is a generated podman secret. EMQX reads it only on the very first
 #     boot of an empty data volume; rotate it later with `emqx ctl admins passwd admin <new>`.
 #   * Every port binds 127.0.0.1 unless WOOW_EMQX_BIND says otherwise.
+#   * The MQTT listeners open only once authentication and authorization are ready (ERL_AFLAGS and
+#     ExecStartPost= below), and close before the broker stops (ExecStop= below).
 [Unit]
 Description=Woow EMQX MQTT broker
 Documentation=https://github.com/WOOWTECH/Woow_podman_emqx
@@ -39,6 +41,13 @@ Environment=EMQX_LISTENERS__TCP__NGROK__ENABLE=true
 Environment="EMQX_LISTENERS__TCP__NGROK__BIND=\"127.0.0.1:1884\""
 Environment=EMQX_LISTENERS__TCP__NGROK__PROXY_PROTOCOL=true
 Environment=EMQX_LISTENERS__TCP__NGROK__ENABLE_AUTHN=quick_deny_anonymous
+# EMQX 5.8.9 opens its MQTT listeners while it boots, about 0.2 to 0.5 s before authentication and authorization are
+# up: in that window it accepted logins with a wrong password and logins without credentials. The broker boots without
+# them (the emqx application's boot_modules without "listeners"; every Erlang VM in the container reads ERL_AFLAGS,
+# only the broker has an emqx application to apply it to, and the env file cannot override an Environment= line), and
+# ExecStartPost= below opens them once authentication and authorization are ready. See CHANGELOG.md for the upstream
+# fixes after which this line and that gate can go.
+Environment="ERL_AFLAGS=-emqx boot_modules [broker]"
 # Non-secret EMQX_* overrides plus the WOOW_* installer knobs (EMQX ignores those). Required file.
 EnvironmentFile=%h/.config/emqx/emqx.env
 Secret=woow-emqx-dashboard-password,type=env,target=EMQX_DASHBOARD__DEFAULT_PASSWORD
@@ -78,6 +87,11 @@ PodmanArgs=--stop-timeout=30
 # or restart stops the joiners first (PartOf=/After=), so this removes leftovers only; no volume
 # and no other container is touched.
 ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok
+# Open the MQTT listeners once authentication and authorization are ready (config/listener-gate.sh, installed by
+# scripts/install.sh). Bounded (300 s, within TimeoutStartSec=600). When it cannot open them it stops every listener
+# that runs and fails, so that this start fails visibly and Restart=always starts the broker again. A start or restart
+# by systemctl, install.sh, upgrade.sh or the settings page returns once the listeners are open.
+ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh
 # Stop the MQTT listeners before the broker shuts down, so that no client can log in while it stops.
 # EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that connects
 # in that window crashes the authentication hook, and EMQX logs the failed call with its arguments,

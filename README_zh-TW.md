@@ -244,6 +244,18 @@ broker 每次停止前都會先停掉它的 MQTT 監聽器，讓 EMQX 關閉期�
 `install.sh` 或 `upgrade.sh` 開始得更早，就從它們開始的時間算起：它們重啟時記下的密碼仍會讓升級失敗，
 先前執行留下的則列為 WARN，直到日誌輪替為止。
 
+broker 每次啟動，都要等帳號驗證與授權準備好之後才打開 MQTT 監聽器。EMQX 5.8.9 在開機過程中就打開監聽器，
+比帳號驗證就緒早不到一秒，這段時間內任何登入都會被接受，包括密碼錯誤與完全沒有帳密的登入。單元讓 broker
+開機時不打開監聽器（`quadlet/emqx.container` 的 `ERL_AFLAGS=-emqx boot_modules [broker]`，env 檔與設定頁
+都改不了），再由 `ExecStartPost=` 執行 `config/listener-gate.sh`（安裝為 `~/.config/emqx/listener-gate.sh`）：
+它等到 EMQX 的應用程式全部啟動、帳號驗證與授權都初始化完成，才打開所有啟用的監聽器，並確認它們都在執行。
+經由 `systemctl --user`、`install.sh`、`upgrade.sh` 或設定頁的啟動與重啟，會在監聽器打開後才返回；Dashboard
+與健康檢查不必等它。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器，並讓
+這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
+systemd 會再啟動 broker（`Restart=always`）。等映像本身在節點就緒前拒絕連線
+（[emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356)、
+[emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)），就可以拿掉這道關卡。
+
 ## 備份與還原
 
 ```bash
@@ -350,6 +362,7 @@ quadlet/                 帶 @@VAR@@ 標記的 Quadlet 單元；quadlet/render-v
 quadlet/optional/        ngrok 通道單元
 config/emqx.env.example  ~/.config/emqx/emqx.env 的範本
 config/base.hocon        認證器預設值，安裝到 ~/.config/emqx/base.hocon
+config/listener-gate.sh  emqx.service 的 ExecStartPost=：帳號驗證就緒後才打開 MQTT 監聽器
 scripts/                 install、upgrade、uninstall、backup、restore、ngrok-url、migrate-legacy
 scripts/legacy-common.sh rename 與 capture 回復輔助函式，以及 volume 沿用驗證
 scripts/render-args.sh   由 env 檔計算的值（install.sh 與 tests/dryrun.sh 共用）
@@ -359,6 +372,8 @@ tests/dryrun.sh          產生單元 + Quadlet 4.9.3 dry-run + systemd-analyze 
 tests/smoke.sh           在主機上的安裝後檢查
 tests/smoke-a8.sh        A8 的日誌範圍（目前這次 broker 執行、--since），以替身驗證（CI）
 tests/stop-listeners.sh  broker 停止前先停監聽器：單元中的那一行與 app_stop_listeners（CI）
+tests/listener-gate.sh   以 podman 替身驗證啟動關卡：重試、時間上限、失敗處理（CI）
+tests/listener-gate-erlang.sh  在 Erlang VM 上以替代的 EMQX 模組驗證啟動關卡的 Erlang 呼叫（CI）
 tests/stop-path-e2e.sh   在 MQTT 負載下實際執行停止流程，跑在用完即丟的 GitHub runner 上（stop-path-e2e.yml）
 tests/lint-repo.sh       憑證掃描、compose 移除、README 與 EMQX 不變條件（CI）
 tests/rollback-model.sh  以 tests/shims 驗證回復模型與沿用驗證（CI）

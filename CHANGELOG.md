@@ -29,6 +29,27 @@
   failed hook call (commit [c6f8e23](https://github.com/emqx/emqx/commit/c6f8e2369c7d981e409977a9a1309d87e94dcd67),
   which reached master with the merge of emqx/emqx#14261). The open-source 5.8 line ends at 5.8.9, and 5.9.0 and
   later are under the Business Source License 1.1: the image stays at 5.8.9.
+- The broker's MQTT listeners open only once its authentication and authorization are ready. EMQX 5.8.9 opens them
+  while it boots, 0.2 to 0.5 s before emqx_auth has registered its hooks, and accepts every login in between: in the
+  e2e runs of the listener stop, 110 to 165 logins with a wrong password or without credentials were accepted per job
+  while the broker started (runs 52168325241 and 52170046900). `quadlet/emqx.container` now boots the broker without
+  them (`Environment="ERL_AFLAGS=-emqx boot_modules [broker]"`: emqx_app then skips `emqx_listeners:start/0`; an
+  `Environment=` line beats the env file, and the settings page refuses `ERL_*`), and `ExecStartPost=` runs
+  `config/listener-gate.sh`, which `install.sh` installs as `~/.config/emqx/listener-gate.sh`. It waits until every
+  application of the broker has started (`emqx_machine` runs), authentication is initialized (emqx_authn_chains
+  dropped its `authenticate_deny` hook) and authorization is initialized (emqx_authz holds its `authorize` hook, no
+  longer `authorize_deny`), puts `boot_modules` back to EMQX's default (so that a shutdown stops the listeners again),
+  opens them with `emqx_listeners:start/0` and checks that every enabled listener runs. A start or restart through
+  `systemctl --user`, `install.sh`, `upgrade.sh` or the settings page returns once the listeners are open; the
+  dashboard and the healthcheck (`/status` on the dashboard listener) do not wait for them. When the listeners cannot
+  be opened (not within `WOOW_EMQX_GATE_SECONDS`, 300 s by default; a listener that does not start; a broker that
+  booted with its listeners on), the gate stops the listeners that run and exits 1: the start of `emqx.service` fails
+  visibly (`listener-gate: ERROR: ...` in its journal) and `Restart=always` starts the broker again; it never runs
+  with its listeners closed behind a successful start. The rollback of `upgrade.sh` to an older version removes the
+  gate with the units of the failed upgrade. Upstream: EMQX refuses connections until the node is ready with
+  [emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356) (5.8.12, 5.9.4, 5.10.5) and
+  [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357); the gate and the `ERL_AFLAGS` line can go once the
+  image has them.
 - `tests/smoke.sh` A8 counts the emqx.service journal of the current broker run: from the start of the current
   invocation, or from the new `--since T` when that is earlier (`install.sh` and `upgrade.sh` pass the moment they
   started, so a password logged by their own restart still fails). A password that an earlier run left in the journal

@@ -103,6 +103,20 @@ check "the listener stop calls emqx_listeners:stop_listener/1 for every running 
 check "the listener stop and podman's stop timeout fit into TimeoutStopSec (and the 180 s shutdown budget)" \
   stop_bound_ok "$WORK/example/out/emqx.container"
 
+# The start gate: EMQX 5.8.9 opens its MQTT listeners while it boots, before authentication and authorization are up.
+# The broker boots without them (ERL_AFLAGS, which the env file cannot override) and ExecStartPost= opens them once
+# both are ready (config/listener-gate.sh, installed by install.sh).
+gate_env='Environment="ERL_AFLAGS=-emqx boot_modules [broker]"'
+gate_line='ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh'
+check "the broker boots without its MQTT listeners (boot_modules without listeners)" has_line example emqx.container \
+  "$gate_env"
+check "emqx.service opens the MQTT listeners through the start gate" has_line example emqx.container "$gate_line"
+one_start_post() { [[ $(grep -c '^ExecStartPost=' "$1") == 1 ]]; }
+check "emqx.container has exactly one ExecStartPost=" one_start_post "$WORK/example/out/emqx.container"
+# shellcheck disable=SC2016 # a literal line of install.sh
+check "install.sh installs the start gate" grep -qxF 'cp -p "$REPO/config/listener-gate.sh" "$WORK/out/config/listener-gate.sh"' \
+  "$REPO/scripts/install.sh"
+
 # The podman 4.9.3 generator keeps the line in the unit it writes, next to the --replace it protects.
 if ql_dryrun "$WORK/example/out" --verify --keep "$WORK/example/gen" >/dev/null 2>&1; then
   check "the generated emqx.service runs the cleanup" grep -qxF -- "$prestart_line" "$WORK/example/gen/emqx.service"
@@ -112,6 +126,10 @@ if ql_dryrun "$WORK/example/out" --verify --keep "$WORK/example/gen" >/dev/null 
   # order, and the podman 4.9.3 generator appends its podman rm after the lines of the unit's [Service] section.
   check "the generated emqx.service stops the listeners first, then removes the container (ExecStop= order)" \
     stop_order_ok "$WORK/example/gen/emqx.service"
+  check "the generated emqx.service runs the start gate after the start" \
+    grep -qxF -- "$gate_line" "$WORK/example/gen/emqx.service"
+  check "the generated emqx.service hands the boot setting to the broker container (podman --env)" \
+    grep -qE -- '^ExecStart=/usr/bin/podman run .*ERL_AFLAGS=-emqx boot_modules \[broker\]' "$WORK/example/gen/emqx.service"
 else
   echo "FAIL the example variant could not be generated again for the unit checks"
   failures=$((failures + 1))

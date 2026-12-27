@@ -9,8 +9,12 @@
 #   userenv                   linger, the user manager and its bus, rootless podman
 #   secrets                   generated throwaway values, masked line by line first; the package's three podman secrets
 #   install <commit>          the package at <commit> from a clone of the public repository (the state before)
-#   clients-start             8 clients of the package's MQTT user that keep reconnecting, and two probes
-#   restarts <n> <label>      n restarts of emqx.service while the clients connect
+#   clients-start             8 clients of the package's MQTT user that keep reconnecting, and two probes; a retained
+#                             message and a persistent session of the package user
+#   restarts <n> <label>      n restarts of emqx.service while the clients connect. Under a unit with the start gate
+#                             each restart must open the MQTT listeners through it, accept no login with a wrong
+#                             password or without credentials, and bring back all 8 clients, the dashboard login, the
+#                             healthcheck and the retained message; before it, the accepted logins are recorded
 #   a8-current-run            tests/smoke.sh of this checkout on the password lines that the restarts before left: with
 #                             --since before them A8 must fail; without, A8 counts the current run and passes (WARN)
 #   fix-arrives               remember the moment and the client counters before this checkout acts for the first time
@@ -20,6 +24,11 @@
 #   upgrade <label> [cold]    upgrade.sh of this checkout (with --cold: the cold backup stops the broker under the unit
 #                             that runs); it must succeed
 #   frozen-restart            restart while the broker does not answer: the listener stop fails, the stop must not hang
+#   settings-apply            a runtime setting changed through scripts/settings.py (what the Cockpit page runs) and
+#                             back: each run restarts the broker through the start gate and succeeds
+#   gate-fails                the start gate cannot open the listeners in time (a drop-in sets its bound to 1 s): the
+#                             start fails visibly, the listeners stay closed, systemd starts it again; without the
+#                             drop-in the next restart opens them
 #   uninstall-unit            uninstall.sh of this checkout while the package broker runs under emqx.service: it stops
 #                             the listeners first, and the unit stop stops the broker
 #   uninstall-foreign         a container named woow-emqx that no unit runs (a compose-era broker on a host without
@@ -48,6 +57,9 @@ STATUS=$WORK/clients-status.json
 QDIR=$HOME/.config/containers/systemd
 UNIT_FILE=$QDIR/emqx.container
 LISTENER_STOP='emqx_listeners:stop_listener'
+GATE_LINE='ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh'
+GATE_DROPIN=$HOME/.config/systemd/user/emqx.service.d/e2e-gate-fails.conf
+SESSION_ID=e2e-session-0
 
 py() { python3 "$HERE/stop_path_e2e.py" "$@"; }
 say() { printf '\n=== %s\n' "$*"; }
@@ -64,6 +76,15 @@ log_has() { grep -cF -- "$2" "$1"; } # log_has <file> <fixed string>: prints the
 log_lacks() { if grep -qF -- "$2" "$1"; then echo "found: $2"; return 1; fi; echo "absent: $2"; }
 unit_has_listener_stop() { grep -F 'ExecStop=' "$UNIT_FILE" | grep -cF "$LISTENER_STOP"; }
 unit_lacks_listener_stop() { if grep -qF "$LISTENER_STOP" "$UNIT_FILE"; then echo 'present'; return 1; fi; echo 'absent'; }
+unit_has_gate() { grep -cxF -- "$GATE_LINE" "$UNIT_FILE"; }
+unit_lacks_gate() { if grep -qF 'listener-gate' "$UNIT_FILE"; then echo 'present'; return 1; fi; echo 'absent'; }
+# unit_is_before: the installed emqx.container is the one that the install of the state before put there
+unit_is_before() {
+  local s
+  s=$(sha256sum "$UNIT_FILE" | cut -d' ' -f1)
+  echo "emqx.container $s"
+  [[ $s == "$(cat "$WORK/unit-before.sha256")" ]]
+}
 mqtt_user() { sed -n 's/^WOOW_EMQX_MQTT_USER=//p' "$HOME/.config/emqx/emqx.env" | tail -n 1; }
 counter() { py status --file "$STATUS" --key "$1"; }
 counter_is() { local v; v=$(counter "$1"); echo "$1 = $v"; test "$v" "$2" "$3"; } # counter_is <key> <test op> <n>
@@ -160,6 +181,64 @@ wait_logins_after() {
   return 1
 }
 elapsed() { python3 -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$1" "$2"; }
+# accepted_now: logins with a wrong password or without credentials that the broker accepted so far (the probes'
+# counters, not capped)
+accepted_now() { echo $(($(counter wrong_password_accepted) + $(counter anonymous_accepted))); }
+# accepted_since <n>: no login that must fail was accepted since accepted_now printed n
+accepted_since() {
+  local n
+  n=$(accepted_now)
+  echo "logins with a wrong password or without credentials accepted since then: $((n - $1))"
+  ((n == $1))
+}
+# wait_clients_back <epoch> <seconds>: every package client (6 that churn, 2 that stay connected) logged in after it
+wait_clients_back() {
+  local deadline=$((SECONDS + $2))
+  while ((SECONDS < deadline)); do
+    if py clients-back --file "$STATUS" --after "$1" >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  py clients-back --file "$STATUS" --after "$1"
+}
+# outage_began <from> <to>: when the longest gap between two package logins in [from, to] began (the last login
+# before the listeners closed); <from> when there is none
+outage_began() {
+  local b
+  b=$(py gap --file "$STATUS" --from "$1" --to "$2" --start)
+  printf '%s' "${b:-$1}"
+}
+dashboard_login() {
+  local port
+  port=$(sed -n 's/^WOOW_EMQX_PORT_DASHBOARD=//p' "$HOME/.config/emqx/emqx.env" | tail -n 1)
+  py dashboard --dir "$PRIV" --url "http://127.0.0.1:${port:-18083}"
+}
+mqtt() { local cmd=$1; shift; py "$cmd" --dir "$PRIV" --user "$(mqtt_user)" "$@"; }
+retained_intact() { mqtt retain-check --topic "$(mqtt_user)/e2e/retained" --payload "$(cat "$WORK/retained.payload")"; }
+# session_round <tag>: a persistent session (clean session off, QoS 1 subscription) goes offline, a QoS 1 message is
+# published for it, it comes back: the session is still there and gets the message (no restart in between)
+session_round() {
+  local topic
+  topic="$(mqtt_user)/e2e/session"
+  mqtt session-create --client-id "$SESSION_ID" --topic "$topic" &&
+    mqtt session-publish --topic "$topic" --payload "round-$1" &&
+    mqtt session-check --client-id "$SESSION_ID" --topic "$topic" --payload "round-$1"
+}
+# session_offline <tag>: a persistent session offline with a QoS 1 message queued for it (looked for after a restart)
+session_offline() {
+  local topic
+  topic="$(mqtt_user)/e2e/session"
+  mqtt session-create --client-id "$SESSION_ID" --topic "$topic" &&
+    mqtt session-publish --topic "$topic" --payload "across-$1"
+}
+# session_after_restart <tag>: what a restart left of that session; recorded (EMQX 5.8.9 keeps sessions in memory)
+session_after_restart() {
+  local out
+  out=$(mqtt session-check --client-id "$SESSION_ID" --topic "$(mqtt_user)/e2e/session" --payload "across-$1" 2>&1 |
+    tail -n 1 || true)
+  printf '%s\n' "${out#persistent session "$SESSION_ID": }" >"$WORK/session-across-$1"
+  py rec --res "$RES" --phase info --name "persistent session across a restart ($1): $out" --rc 0
+}
+same_text() { printf '%s: %s\n%s: %s\n' "$1" "$(cat "$1")" "$2" "$(cat "$2")"; cmp -s "$1" "$2"; }
 # journald_suppressed: messages of emqx.service that journald dropped (rate limit); the counts are complete when 0
 journald_suppressed() {
   local n
@@ -260,7 +339,13 @@ phase_install() {
   tail -n 25 "$RES/install-before.log"
   check install "install.sh at ${commit:0:12} with its smoke test" bash -c \
     "test $rc = 0 && grep -F 'is installed and healthy' '$RES/install-before.log'"
-  check install 'the installed emqx.container has no listener stop (the state before)' unit_lacks_listener_stop
+  sha256sum "$UNIT_FILE" | cut -d' ' -f1 >"$WORK/unit-before.sha256"
+  if [[ ${E2E_BEFORE_STOPS_LISTENERS:-0} == 1 ]]; then
+    check install 'the installed emqx.container stops the listeners first (the state before)' unit_has_listener_stop
+  else
+    check install 'the installed emqx.container has no listener stop (the state before)' unit_lacks_listener_stop
+  fi
+  check install 'the installed emqx.container has no start gate (the state before)' unit_lacks_gate
   gate install
 }
 
@@ -280,13 +365,23 @@ phase_clients_start() {
   check clients 'a login without credentials is refused' counter_is anonymous_refused -gt 0
   check clients 'the running broker accepts no wrong password' counter_is wrong_password_accepted -eq 0
   check clients 'the running broker accepts no login without credentials' counter_is anonymous_accepted -eq 0
+  say 'a retained message and a persistent session of the package user (MQTT 3.1.1, QoS 1)'
+  printf 'e2e-retained-%s\n' "$(date +%s)" >"$WORK/retained.payload"
+  check clients 'a retained message is published' mqtt retain-set --topic "$(mqtt_user)/e2e/retained" \
+    --payload "$(cat "$WORK/retained.payload")"
+  check clients 'a new client gets the retained message' retained_intact
+  check clients 'a persistent session gets the message queued while it was offline' session_round before
   gate clients
 }
 
-# one_restart <label>: systemctl --user restart emqx.service, then health and the clients' next login
+# one_restart <label>: systemctl --user restart emqx.service, then health and the clients' next login. Under a unit
+# with the start gate also: the gate opened the listeners, no login that must fail was accepted, all 8 clients, the
+# dashboard login and the retained message are back. Without it the accepted logins of the restart are recorded.
 one_restart() {
-  local label=$1 t0 t1 t2 t3 rc=0 old new gap
+  local label=$1 t0 t1 t2 t3 rc=0 old new gap gated=0 acc0
+  unit_has_gate >/dev/null && gated=1
   old=$(container_id)
+  acc0=$(accepted_now)
   t0=$(now)
   systemctl --user restart emqx.service || rc=$?
   t1=$(now)
@@ -302,18 +397,38 @@ one_restart() {
   check restarts "$label: a new broker container runs" test "$old" != "$new"
   check restarts "$label: the broker is healthy again" wait_healthy 5
   check restarts "$label: the clients log in again" wait_logins_after "$t1" 5
+  sleep 2
+  count "$label" "$t0" >/dev/null
+  if ((gated)); then
+    check restarts "$label: the start gate opened the MQTT listeners" expect --label "$label" --key gate_opens --op eq --value 1
+    check restarts "$label: no MQTT listener opened while the broker booted" \
+      expect --label "$label" --key starts --op eq --value 0
+    check restarts "$label: no login with a wrong password or without credentials accepted" accepted_since "$acc0"
+    check restarts "$label: all 8 package clients log in again" wait_clients_back "$(outage_began "$t0" "$t3")" 60
+    check restarts "$label: the dashboard login works" dashboard_login
+    check restarts "$label: the retained message is intact" retained_intact
+  else
+    py rec --res "$RES" --phase info --name "$label (no start gate): $(accepted_since "$acc0" | sed 's/since then/in this restart/')" --rc 0
+  fi
 }
 
 phase_restarts() {
   local n=${1:?usage: restarts <n> <label>} label=${2:?usage: restarts <n> <label>} i t
   t=$(now)
   printf '%s\n' "$t" >"$WORK/restarts-$label.since"
+  session_offline "$label" >/dev/null 2>&1 || echo "could not leave a persistent session offline before the restarts"
   for i in $(seq 1 "$n"); do
     say "restart $i of $n ($label) while the clients connect"
     one_restart "$label-$i"
+    ((i > 1)) || session_after_restart "$label"
     sleep 5
   done
   count "restarts-$label" "$t"
+  if [[ $label == before ]]; then
+    # the "before" of the start gate: the same probes, the unit of the state before (judged in assert-fixed)
+    check before 'before the start gate: logins with a wrong password or without credentials were accepted while the broker started' \
+      expect --label restarts-before --key probe_accepted_in_starts --op gt --value 0
+  fi
   gate restarts
 }
 
@@ -366,7 +481,9 @@ EOF
     "test $rc != 0 && grep -F 'upgrade failed and was rolled back; the previous version is running again' '$RES/upgrade-rollback.log'"
   check rollback 'the rollback stopped the MQTT listeners before it restarted the saved units' \
     log_has "$RES/upgrade-rollback.log" 'stopped the MQTT listeners of woow-emqx first'
-  check rollback 'the saved emqx.container is back (no listener stop of its own)' unit_lacks_listener_stop
+  check rollback 'the saved emqx.container is back (the one of the state before)' unit_is_before
+  check rollback 'the rollback removed the start gate that the failed upgrade installed' \
+    test ! -e "$HOME/.config/emqx/listener-gate.sh"
   check rollback 'the broker is healthy after the rollback' wait_healthy 120
   check rollback 'the clients log in after the rollback' wait_logins_after "$(now)" 60
   count rollback "$t"
@@ -374,6 +491,12 @@ EOF
     expect --label rollback --key journal_mqtt-password --op eq --value 0
   check rollback 'no journal entry holds the probe'"'"'s wrong password since this upgrade started' \
     expect --label rollback --key journal_wrong-password --op eq --value 0
+  check rollback 'the upgraded unit opened the listeners through the start gate before its smoke test failed' \
+    expect --label rollback --key gate_opens --op eq --value 1
+  check rollback 'the unit of the state before opened them while the broker booted (the rollback'"'"'s restart only)' \
+    expect --label rollback --key starts --op eq --value 1
+  check rollback 'no login that must fail was accepted outside that start of the state before' \
+    expect --label rollback --key probe_accepted_elsewhere --op eq --value 0
   gate rollback
 }
 
@@ -411,12 +534,14 @@ EOF
   check refused 'upgrade.sh does not claim a rollback' \
     log_lacks "$RES/upgrade-restart-refused.log" 'the previous version is running again'
   check refused 'the same broker container still runs' test "$old" = "$new"
-  check refused 'the saved emqx.container is back (no listener stop of its own)' unit_lacks_listener_stop
+  check refused 'the saved emqx.container is back (the one of the state before)' unit_is_before
   check refused 'the clients log in again: the listeners serve' wait_logins_after "$(now)" 60
   check refused 'the broker is healthy' wait_healthy 60
   count refused "$t"
   check refused 'no journal entry holds the MQTT password since this upgrade started' \
     expect --label refused --key journal_mqtt-password --op eq --value 0
+  check refused 'no login with a wrong password or without credentials accepted since this upgrade started' \
+    expect --label refused --key probe_accepted_total --op eq --value 0
   gate refused
 }
 
@@ -451,11 +576,34 @@ phase_upgrade() {
       log_has "$RES/upgrade-$label.log" 'WARN A8 a password appears in the emqx.service journal of an earlier broker run'
   fi
   check "upgrade-$label" 'the installed emqx.container stops the listeners first' unit_has_listener_stop
+  check "upgrade-$label" 'the installed emqx.container boots the broker without its MQTT listeners and runs the start gate' \
+    bash -c "grep -cxF 'Environment=\"ERL_AFLAGS=-emqx boot_modules [broker]\"' '$UNIT_FILE' && grep -cxF '$GATE_LINE' '$UNIT_FILE'"
+  check "upgrade-$label" 'the start gate is installed' test -f "$HOME/.config/emqx/listener-gate.sh"
   check "upgrade-$label" 'the broker is healthy' wait_healthy 120
   check "upgrade-$label" 'the clients log in' wait_logins_after "$(now)" 60
+  sleep 2
   count "upgrade-$label" "$t"
   check "upgrade-$label" 'no journal entry holds the MQTT password since this upgrade started' \
     expect --label "upgrade-$label" --key journal_mqtt-password --op eq --value 0
+  if [[ $label == fix ]]; then
+    check "upgrade-$label" 'the upgraded unit opened the listeners through the start gate' \
+      expect --label "upgrade-$label" --key gate_opens --op eq --value 1
+  fi
+  if [[ $mode == cold ]]; then
+    check "upgrade-$label" 'only the cold backup'"'"'s start under the unit of the state before opened them while booting' \
+      expect --label "upgrade-$label" --key starts --op le --value 1
+  else
+    check "upgrade-$label" 'no MQTT listener opened while the broker booted' \
+      expect --label "upgrade-$label" --key starts --op eq --value 0
+    check "upgrade-$label" 'no login with a wrong password or without credentials accepted since this upgrade started' \
+      expect --label "upgrade-$label" --key probe_accepted_total --op eq --value 0
+  fi
+  check "upgrade-$label" 'no login that must fail was accepted outside a start of the state before' \
+    expect --label "upgrade-$label" --key probe_accepted_elsewhere --op eq --value 0
+  check "upgrade-$label" 'the start gate did not fail' expect --label "upgrade-$label" --key gate_errors --op eq --value 0
+  check "upgrade-$label" 'the retained message is intact' retained_intact
+  check "upgrade-$label" 'the dashboard login works' dashboard_login
+  check "upgrade-$label" 'a persistent session gets the message queued while it was offline' session_round "$label"
   gate "upgrade-$label"
 }
 
@@ -485,7 +633,113 @@ phase_frozen_restart() {
     expect --label frozen --key listener_stops_by_the_unit --op eq --value 0
   check frozen 'the stop still finished within its bounds (listener stop 25 s + podman stop 30 s + slack)' \
     expect --label frozen --key stop_s_max --op le --value 70
+  check frozen 'the start gate opened the listeners of the new broker' expect --label frozen --key gate_opens --op eq --value 1
+  check frozen 'no login with a wrong password or without credentials accepted' \
+    expect --label frozen --key probe_accepted_total --op eq --value 0
+  check frozen 'all 8 package clients log in again' wait_clients_back "$(outage_began "$t0" "$(now)")" 60
+  check frozen 'the retained message is intact' retained_intact
   gate frozen
+}
+
+# settings_value <key>: the value that scripts/settings.py get reports
+settings_value() {
+  python3 -I "$REPO/scripts/settings.py" get | tail -n 1 |
+    python3 -c 'import json, sys; print(json.loads(sys.stdin.read())["values"][sys.argv[1]])' "$1"
+}
+# settings_run <json>: scripts/settings.py apply (what the Cockpit page runs), then wait for its background run
+settings_run() {
+  local out state='' i
+  out=$(printf '%s' "$1" | python3 -I "$REPO/scripts/settings.py" apply 2>&1) || { echo "$out"; return 1; }
+  echo "$out" | tail -n 1
+  for i in $(seq 1 300); do
+    state=$(python3 -I "$REPO/scripts/settings.py" get | tail -n 1 |
+      python3 -c 'import json, sys; print(json.loads(sys.stdin.read())["apply"].get("state", ""))')
+    [[ $state == queued || $state == running ]] || break
+    sleep 1
+  done
+  echo "background run: $state"
+  [[ $state == succeeded ]]
+}
+
+# settings-apply: the log level (a runtime setting) changed through the settings engine and back; each run
+# try-restarts emqx.service, which returns once the start gate opened the listeners, and watches it
+phase_settings_apply() {
+  local t level acc0 v
+  say 'a runtime setting changed through scripts/settings.py (the Cockpit page), then back'
+  level=$(settings_value log_level)
+  v=error
+  [[ $level != error ]] || v=warning
+  for v in "$v" "$level"; do
+    t=$(now)
+    acc0=$(accepted_now)
+    check settings "the settings engine applied log_level=$v and its run succeeded" settings_run "{\"set\": {\"log_level\": \"$v\"}}"
+    check settings "log_level is $v" test "$(settings_value log_level)" = "$v"
+    check settings 'the broker is healthy' wait_healthy 120
+    check settings 'all 8 package clients log in again' wait_clients_back "$(outage_began "$t" "$(now)")" 60
+    sleep 2
+    count "settings-$v" "$t" >/dev/null
+    check settings "the restart of that run opened the listeners through the start gate" \
+      expect --label "settings-$v" --key gate_opens --op eq --value 1
+    check settings 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
+    check settings 'the retained message is intact' retained_intact
+  done
+  check settings 'the dashboard login works' dashboard_login
+  gate settings
+}
+
+# gate-fails: the start gate cannot open the listeners within its bound (a drop-in sets it to 1 s, shorter than the
+# broker's boot). The start must fail visibly, no MQTT listener may run and no client log in; systemd starts the broker
+# again (Restart=always). Without the drop-in the next restart opens the listeners.
+phase_gate_fails() {
+  local t0 t1 rc=0 acc0 n0 n1 i states='' ok_before
+  say 'the start gate fails (its bound set to 1 s by a drop-in): the start must fail visibly'
+  mkdir -p "$(dirname "$GATE_DROPIN")"
+  printf '[Service]\nEnvironment=WOOW_EMQX_GATE_SECONDS=1\n' >"$GATE_DROPIN"
+  systemctl --user daemon-reload
+  acc0=$(accepted_now)
+  n0=$(systemctl --user show -p NRestarts --value emqx.service)
+  t0=$(now)
+  timeout 300 systemctl --user restart emqx.service >"$RES/gate-fails-restart.log" 2>&1 || rc=$?
+  t1=$(now)
+  ok_before=$(counter package_last_ok)
+  for i in $(seq 1 45); do
+    states+="$(systemctl --user is-active emqx.service 2>&1 || true) "
+    sleep 1
+  done
+  n1=$(systemctl --user show -p NRestarts --value emqx.service)
+  check gate-fails "systemctl --user restart failed (rc $rc after $(elapsed "$t0" "$t1") s)" test "$rc" != 0
+  check gate-fails 'the unit never became active in the 45 s after it' bash -c "echo '$states'; ! grep -qw active <<<'$states'"
+  # a manual restart sets NRestarts back to 0; from then on it counts the automatic restarts
+  check gate-fails "systemd started the broker again on its own (Restart=always; NRestarts $n0 before, $n1 after)" \
+    test "$n1" -ge 1
+  count gate-fails "$t0"
+  check gate-fails 'the start gate said why it failed' expect --label gate-fails --key gate_errors --op ge --value 1
+  check gate-fails 'no MQTT listener started' expect --label gate-fails --key mqtt_listener_starts --op eq --value 0
+  check gate-fails 'no package client logged in after the failed restart' python3 -c \
+    'import sys; print(f"last package login {sys.argv[1]}, restart failed at {sys.argv[2]}"); sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' \
+    "$(counter package_last_ok)" "$t1"
+  check gate-fails 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
+  journalctl --user -u emqx.service --since "@${t0%.*}" -o cat --no-pager 2>/dev/null | grep -E '^listener-gate: ' \
+    >"$RES/gate-fails-gate.log" || true
+  tail -n 5 "$RES/gate-fails-gate.log"
+  say 'without the drop-in the next restart opens the listeners'
+  rm -f "$GATE_DROPIN"
+  systemctl --user daemon-reload
+  systemctl --user reset-failed emqx.service >/dev/null 2>&1 || true
+  t0=$(now)
+  acc0=$(accepted_now)
+  rc=0
+  timeout 300 systemctl --user restart emqx.service || rc=$?
+  t1=$(now)
+  check gate-fails "without the drop-in: systemctl --user restart succeeded ($(elapsed "$t0" "$t1") s)" test "$rc" = 0
+  check gate-fails 'the broker is healthy' wait_healthy 120
+  check gate-fails 'all 8 package clients log in again' wait_clients_back "$ok_before" 60
+  sleep 2
+  count gate-fails-recovered "$t0" >/dev/null
+  check gate-fails 'the start gate opened the listeners' expect --label gate-fails-recovered --key gate_opens --op eq --value 1
+  check gate-fails 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
+  check gate-fails 'the retained message is intact' retained_intact
+  gate gate-fails
 }
 
 # uninstall-unit: uninstall.sh of this checkout while the package broker runs under emqx.service and the clients
@@ -567,7 +821,7 @@ phase_assert_baseline() {
 }
 
 # info_accepted <count label>: logins with a wrong password or without credentials that the broker accepted, by when
-# (recorded, not judged: the start window is EMQX's own boot order, outside this change)
+# (recorded; the checks above judge them)
 info_accepted() {
   local w a by
   w=$(counter wrong_password_accepted) a=$(counter anonymous_accepted)
@@ -577,7 +831,9 @@ rows = [json.loads(line) for line in open(sys.argv[1]) if json.loads(line)['labe
 c = rows[-1]
 print(f"{c['probe_accepted_in_stops']} while the broker stopped, {c['probe_accepted_in_starts']} while it started "
       f"(listeners open before every application is up: {c['starts']} starts, median {c['start_window_s_median']} s, "
-      f"max {c['start_window_s_max']} s), {c['probe_accepted_elsewhere']} elsewhere")
+      f"max {c['start_window_s_max']} s), {c['probe_accepted_elsewhere']} elsewhere; the start gate opened the "
+      f"listeners {c['gate_opens']} times (median {c['gate_open_after_s_median']} s, max {c['gate_open_after_s_max']} s "
+      f"after 'is running now!') and failed {c['gate_errors']} times")
 PY
 )
   py rec --res "$RES" --phase info --name "logins that must fail but were accepted ($1): wrong password $w and without credentials $a in the whole run; $by" --rc 0
@@ -609,6 +865,16 @@ phase_assert_fixed() {
     expect --label since-fix --key probe_accepted_in_stops --op eq --value 0
   check fixed 'journald suppressed no message of emqx.service (the counts are complete)' \
     expect --label whole-run --key journald_suppressed --op eq --value 0
+  check fixed 'before the start gate: the same probes were accepted while the broker started (the window it closes)' \
+    expect --label restarts-before --key probe_accepted_in_starts --op gt --value 0
+  check fixed 'with it: no login that must fail accepted outside a start of the unit of the state before' \
+    expect --label since-fix --key probe_accepted_elsewhere --op eq --value 0
+  check fixed 'every stop was followed by a start of the state before or one through the start gate, which never failed' \
+    py balance --file "$RES/counts.jsonl" --label since-fix
+  check fixed 'the start gate opened the listeners at least 10 times (rollback test, upgrade, 5 restarts, frozen, 2 settings runs)' \
+    expect --label since-fix --key gate_opens --op ge --value 10
+  check fixed 'a restart does to a persistent session what it did before the start gate (EMQX 5.8.9 keeps sessions in memory)' \
+    same_text "$WORK/session-across-before" "$WORK/session-across-fixed"
   info_accepted since-fix
   gate fixed
 }
@@ -623,6 +889,9 @@ phase_final() {
     systemctl --user show -p ActiveState -p SubState -p NRestarts -p InactiveExitTimestamp emqx.service 2>&1
   } >"$RES/state.txt" || true
   cp "$UNIT_FILE" "$RES/emqx.container.installed" 2>/dev/null || true
+  # what the start gate printed (its own lines only: listener IDs and timings)
+  journalctl --user -u emqx.service -o short-iso --no-pager 2>/dev/null | grep -F ' listener-gate: ' |
+    sed -E 's/^([^ ]+) [^ ]+ /\1 /' >"$RES/listener-gate.log" || true
   say 'results are scrubbed of every generated value before upload (journals are not uploaded)'
   py scrub --dir "$RES" --private "$PRIV"
   py summary --res "$RES" --job "${E2E_JOB:-stop-path}" --run-url "${RUN_URL:-}" --step-summary "${GITHUB_STEP_SUMMARY:-}"
@@ -641,6 +910,8 @@ main() {
     upgrade-rollback) phase_upgrade_rollback ;;
     upgrade-restart-refused) phase_upgrade_restart_refused ;;
     frozen-restart) phase_frozen_restart ;;
+    settings-apply) phase_settings_apply ;;
+    gate-fails) phase_gate_fails ;;
     uninstall-unit) phase_uninstall_unit ;;
     uninstall-foreign) phase_uninstall_foreign ;;
     baseline-upgrade) phase_baseline_upgrade ;;

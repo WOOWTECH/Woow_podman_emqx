@@ -106,6 +106,8 @@ python3 "$REPO/scripts/render-acl.py" --source "$REPO/config/acl.conf" \
   --output "$WORK/out/config/acl.conf" \
   --ha-user "$(ql_env_get WOOW_EMQX_HA_DISCOVERY_USER '')"
 cp -p "$REPO/config/entrance.conf" "$WORK/out/config/entrance.conf"
+# emqx.service's ExecStartPost= (the start gate of the MQTT listeners)
+cp -p "$REPO/config/listener-gate.sh" "$WORK/out/config/listener-gate.sh"
 if [[ $with_ngrok == 1 ]]; then
   cp -p "$REPO/config/ngrok-guard.sh" "$REPO/config/ngrok.sh" "$REPO/config/ngrok-redact.awk" "$WORK/out/config/"
 fi
