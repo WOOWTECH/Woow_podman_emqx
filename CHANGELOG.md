@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- The broker's MQTT listeners are stopped before the broker stops: an `ExecStop=` line in `quadlet/emqx.container`
+  (every restart, `systemctl --user stop`, a shutdown) and `app_stop_listeners` in `scripts/common.sh` for the
+  rollback of `scripts/upgrade.sh`, which restarts saved units that can be older than that line. EMQX 5.8.9 closes its
+  listeners last, after the applications behind them: a client that logged in during that window crashed the
+  authentication hook, and EMQX logged the failed call with its arguments, the client's password included; the
+  smoke test's A8 then failed and `upgrade.sh` rolled back. The call (`emqx_listeners:stop_listener/1` for each
+  running listener, what `emqx ctl listeners stop` does) is runtime only: the configuration keeps every listener
+  enabled. It is bounded (20 s, then SIGKILL after 5 s more) and never fatal (`-`): Quadlet's own stop runs after it
+  in every case, within `TimeoutStopSec=60` and within the 180 s shutdown budget of the README's drop-in.
+  Upstream: EMQX 5.9.0 and later redact the arguments of a failed hook call
+  ([emqx/emqx#14261](https://github.com/emqx/emqx/pull/14261)), and EMQX 6.0.4, 6.1.5, 6.2.4 and 6.3.0 stop the
+  listeners before the applications ([emqx/emqx#18523](https://github.com/emqx/emqx/pull/18523)). Both are under the
+  Business Source License 1.1; the image stays at 5.8.9 (Apache-2.0).
+- `tests/smoke.sh` A8 counts the emqx.service journal of the current broker run: from the start of the current
+  invocation, or from the new `--since T` when that is earlier (`install.sh` and `upgrade.sh` pass the moment they
+  started, so a password logged by their own restart still fails). A password that an earlier run left in the journal
+  is a WARN; before, it failed every later smoke test and rolled back every upgrade until the journal rotated. When
+  systemd cannot say when the current run started, the whole journal counts, as before.
+
 - Settings engine 2.0.8 (byte-identical to Woow_cockpit `app-settings/`, SHA-256 pinned by the tests): after a settings
   change's `try-restart` reports success, the units are watched for 15 seconds; a unit that stops, fails or is
   restarted again and again by systemd in that time (new settings that make the app exit right after it starts)

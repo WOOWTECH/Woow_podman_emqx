@@ -232,6 +232,13 @@ scripts/upgrade.sh            # 跨 EMQX 大版本升級前請加 --cold
 若第 3 或第 4 步失敗，會放回原本的單元，並以原本的映像重啟 broker。新版 EMQX 已經遷移過的資料不會自動
 回復；若要跨大版本退回，請用 `restore.sh` 還原升級前的備份。
 
+broker 每次停止前都會先停掉它的 MQTT 監聽器，讓 EMQX 關閉期間沒有客戶端能登入：`install.sh` 或
+`upgrade.sh` 的重啟、`systemctl --user stop` 或 `restart`、關機（`quadlet/emqx.container` 的
+`ExecStop=`），以及上面的回退（`app_stop_listeners`，因為保存的單元可能比這一行還舊）。否則 EMQX 5.8.9
+會把關閉期間登入的客戶端密碼寫進日誌。smoke 測試的 A8 從目前這次 broker 執行開始計算日誌；若
+`install.sh` 或 `upgrade.sh` 開始得更早，就從它們開始的時間算起：它們重啟時記下的密碼仍會讓升級失敗，
+先前執行留下的則列為 WARN，直到日誌輪替為止。
+
 ## 備份與還原
 
 ```bash
@@ -340,6 +347,9 @@ scripts/lib/             內嵌的 quadlet-lib（請勿修改；CI 會檢查其�
 scripts/settings.py      Cockpit 設定頁的入口（執行 scripts/lib/woow_app_settings.py）；欄位清單在 config/settings.json
 tests/dryrun.sh          產生單元 + Quadlet 4.9.3 dry-run + systemd-analyze verify（CI 與本機）
 tests/smoke.sh           在主機上的安裝後檢查
+tests/smoke-a8.sh        A8 的日誌範圍（目前這次 broker 執行、--since），以替身驗證（CI）
+tests/stop-listeners.sh  broker 停止前先停監聽器：單元中的那一行與 app_stop_listeners（CI）
+tests/stop-path-e2e.sh   在 MQTT 負載下實際執行停止流程，跑在用完即丟的 GitHub runner 上（stop-path-e2e.yml）
 tests/lint-repo.sh       憑證掃描、compose 移除、README 與 EMQX 不變條件（CI）
 tests/rollback-model.sh  以 tests/shims 驗證回復模型與沿用驗證（CI）
 tests/shims/             podman 與 systemctl 測試替身；不會建立任何容器
@@ -356,7 +366,8 @@ docs/migration-rehearsal-toypark1234.md   遷移端對端預演的實際輸出
 |---|---|
 | `install.sh` 說有個容器存在且不受管理 | 先停止執行它的東西（compose、手寫的單元），再用印出的 `podman rename`，或把它移除（見遷移）。 |
 | 安裝後 `emqx.service` 立即失敗 | `journalctl --user -u emqx.service -n 100` 與 `podman logs woow-emqx`；埠被占用會顯示在這裡，可用 `ss -tlnp` 查。 |
-| 重開機後 `emqx.service` 一直失敗，日誌出現 `has dependent containers which must be removed before it`（exit 125） | 上次停止沒有做完，留下了 `woow-emqx-entrance` 或 `woow-emqx-ngrok`。目前的單元會在 broker 啟動前先移除它們；較舊的安裝請執行一次 `scripts/upgrade.sh`。Ubuntu 關機時只給使用者的 systemd 5 秒（`/usr/lib/systemd/system/user@.service.d/timeout.conf`），EMQX 最多要 30 秒才能把資料寫完：在 `/etc/systemd/system/user@<uid>.service.d/` 放一個 `TimeoutStopSec=180` 的 drop-in，就有足夠時間。 |
+| 重開機後 `emqx.service` 一直失敗，日誌出現 `has dependent containers which must be removed before it`（exit 125） | 上次停止沒有做完，留下了 `woow-emqx-entrance` 或 `woow-emqx-ngrok`。目前的單元會在 broker 啟動前先移除它們；較舊的安裝請執行一次 `scripts/upgrade.sh`。Ubuntu 關機時只給使用者的 systemd 5 秒（`/usr/lib/systemd/system/user@.service.d/timeout.conf`），EMQX 最多要 30 秒才能把資料寫完：在 `/etc/systemd/system/user@<uid>.service.d/` 放一個 `TimeoutStopSec=180` 的 drop-in，就有足夠時間。最先執行的監聽器停止只要幾秒（最多 25 秒），也在同一段時間內。 |
+| `upgrade.sh` 回退，並出現 `FAIL A8 the MQTT password appears in ...` | EMQX 5.8.9 把某個客戶端的密碼寫進了日誌，因為該客戶端在 broker 停止時登入。沒有監聽器停止的單元，每次重啟都可能發生。用 `scripts/upgrade.sh` 升到這一版就會裝上監聽器停止；之後先前執行留下的密碼列只會是 WARN（它們會留在日誌裡直到輪替：若其他人讀得到日誌，請更換 MQTT 密碼）。若 FAIL 指的是目前這次執行，表示 broker 停止前沒有先停監聽器：`systemctl --user cat emqx.service` 應該看得到含 `emqx_listeners:stop_listener` 的那行 `ExecStop=`。 |
 | 沿用的 volume 無法登入 Dashboard | admin 密碼存在資料 volume 裡；secret 只在空的 volume 上有作用。 |
 | MQTT 客戶端出現 "not authorised" | 匿名存取已關閉。請使用內建資料庫中的使用者（Dashboard > Authentication）。 |
 | 登出或重開機後單元消失 | `loginctl show-user $USER -p Linger` 必須是 `yes`。 |
