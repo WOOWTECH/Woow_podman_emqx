@@ -57,3 +57,29 @@ for line in 'Environment=EMQX_LISTENERS__TCP__NGROK__ENABLE_AUTHN=quick_deny_ano
 done
 check "the guard and the shared supervisor are both mounted" has_line example+optional emqx-ngrok.container \
   'Volume=%h/.config/emqx/ngrok-guard.sh:/opt/woow/ngrok-guard.sh:ro,Z'
+
+# Leftover namespace joiners: podman refuses to remove a container that others depend on, so a joiner left
+# behind by a stop that never finished made every "podman run --replace" of the broker exit 125. emqx.service
+# removes them first, and every container that joins the broker's network must be on that line.
+prestart_line='ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok'
+check "emqx.service removes leftover joiners before it replaces the broker" has_line example emqx.container \
+  "$prestart_line"
+joiners=0
+for joiner_unit in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container; do
+  grep -qxF 'Network=container:woow-emqx' "$joiner_unit" || continue
+  joiners=$((joiners + 1))
+  joiner_name=$(sed -n 's/^ContainerName=//p' "$joiner_unit")
+  check "the pre-start cleanup names the joiner ${joiner_name:-without ContainerName=} (${joiner_unit#"$REPO"/})" \
+    grep -qE -- "^ExecStartPre=/usr/bin/podman rm --ignore --force( [a-z0-9-]+)* ${joiner_name:-NO_CONTAINER_NAME}( |\$)" \
+    "$WORK/example/out/emqx.container"
+done
+check "both joiners were found (entrance and ngrok)" test "$joiners" -eq 2
+# The podman 4.9.3 generator keeps the line in the unit it writes, next to the --replace it protects.
+if ql_dryrun "$WORK/example/out" --verify --keep "$WORK/example/gen" >/dev/null 2>&1; then
+  check "the generated emqx.service runs the cleanup" grep -qxF -- "$prestart_line" "$WORK/example/gen/emqx.service"
+  check "the generated emqx.service still starts the broker with --replace" \
+    grep -qE '^ExecStart=/usr/bin/podman run .*--replace' "$WORK/example/gen/emqx.service"
+else
+  echo "FAIL the example variant could not be generated again for the unit checks"
+  failures=$((failures + 1))
+fi
