@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""tests/stop_path_e2e.py: helpers of tests/stop-path-e2e.sh, which runs emqx.service's stop path under MQTT load on a
+throwaway GitHub-hosted runner (.github/workflows/stop-path-e2e.yml). Standard library only.
+
+  secrets --dir D               generate the package's three secrets and a wrong password for a probe, print
+                                ::add-mask:: for each of them (line by line) before anything uses them, create the
+                                podman secrets (install.sh keeps existing ones) and keep copies in 0600 files of D
+  mask NAME...                  ::add-mask:: every line of these podman secrets (install.sh derives or creates them)
+  clients --dir D --user U ...  MQTT 3.1.1 clients that keep reconnecting the way devices do, until a stop file appears:
+                                6 that log in and disconnect at once, 2 that stay connected and log in again when the
+                                broker drops them (all as the package's MQTT user), and two probes, one with a wrong
+                                password and one without credentials; their counters go to a status file
+  status --file F --key K       print one counter of the status file
+  delta --file F --at F0 --key K  how much a counter grew since the copy F0 of the status file
+  gap --file F --from T --to T  the longest pause between two logins of the package clients that overlaps that time
+  count --label L --dir D ...   count, in-process, the emqx.service journal entries since --since (all without it) and
+                                the lines of the current container log that hold a generated value, the crash lines of
+                                the authentication hook, the listener stops of the unit and the stop durations; record
+                                and print counts only
+  expect --file F --label L --key K --op OP --value N   compare a recorded count (eq, le, ge, gt)
+  rec / gate                    record a check / fail when a phase has a failed check
+  scrub --dir D --private P     replace every generated value (each line of a multi-line one) in the files of D
+  summary --res D               summary.json and the job summary
+
+Nothing secret is printed: values are compared in-process, only counts leave this script.
+"""
+import argparse
+import json
+import os
+import secrets
+import socket
+import statistics
+import string
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ALNUM = string.ascii_letters + string.digits
+# private file -> the podman secret it becomes (None: only the probe uses it)
+PRIVATE_FILES = {'mqtt-password': 'woow-emqx-mqtt-password', 'dashboard-password': 'woow-emqx-dashboard-password',
+                 'node-cookie': 'woow-emqx-node-cookie', 'wrong-password': None}
+# podman secrets install.sh derives or creates itself (masked after an install, line by line)
+DERIVED_SECRETS = ('woow-emqx-mqtt-bootstrap', 'woow-emqx-ngrok-authtoken')
+# systemd catalog message IDs: unit stopping / stopped
+MSG_STOPPING = 'de5b426a63be47a7b6ac3eaac82e2f6f'
+MSG_STOPPED = '9d1aaa27d60140bd96365438aad20286'
+UNIT_DESCRIPTION = 'Woow EMQX MQTT broker'
+
+
+def write_private(path, value):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(value)
+
+
+def read_private(path):
+    return Path(path).read_text().strip('\n')
+
+
+def mask_lines(value):
+    """::add-mask:: commands for a value, one per line (the runner masks one line per command)."""
+    out = []
+    for line in value.splitlines():
+        for variant in (line.rstrip('\r'), line.strip()):
+            cmd = f'::add-mask::{variant}'
+            if variant and cmd not in out:
+                out.append(cmd)
+    return out
+
+
+def gen(n=32):
+    return ''.join(secrets.choice(ALNUM) for _ in range(n))
+
+
+# ---- secrets / mask ----------------------------------------------------------------------------------------------
+def cmd_secrets(a):
+    d = Path(a.dir)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    values = {name: gen() for name in PRIVATE_FILES}
+    for v in values.values():
+        for line in mask_lines(v):
+            print(line, flush=True)
+    created = 0
+    for fname, secret in PRIVATE_FILES.items():
+        write_private(d / fname, values[fname])
+        if secret and not a.no_podman:
+            subprocess.run(['podman', 'secret', 'create', '--label', 'io.woowtech.app=emqx', secret, '-'],
+                           input=values[fname].encode(), check=True, stdout=subprocess.DEVNULL)
+            created += 1
+    print(f'generated and masked {len(values)} values; created {created} podman secrets')
+
+
+def podman_secret(name):
+    r = subprocess.run(['podman', 'secret', 'inspect', '--showsecret', '--format', '{{.SecretData}}', name],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def cmd_mask(a):
+    for name in a.names:
+        value = podman_secret(name)
+        if value is None:
+            print(f'{name}: no such secret')
+            continue
+        lines = mask_lines(value)
+        for line in lines:
+            print(line, flush=True)
+        print(f'{name}: {len(lines)} mask command(s)')
+
+
+# ---- MQTT clients ------------------------------------------------------------------------------------------------
+def remaining_length(n):
+    out = bytearray()
+    while True:
+        b, n = n % 128, n // 128
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def connect_packet(client_id, user=None, password=None, keepalive=30):
+    def s(b):
+        return len(b).to_bytes(2, 'big') + b
+    flags = 0x02  # clean session
+    payload = s(client_id.encode())
+    if user is not None:
+        flags |= 0x80
+        payload += s(user.encode())
+        if password is not None:
+            flags |= 0x40
+            payload += s(password.encode())
+    body = s(b'MQTT') + bytes([4, flags]) + keepalive.to_bytes(2, 'big') + payload
+    return bytes([0x10]) + remaining_length(len(body)) + body
+
+
+DISCONNECT = bytes([0xE0, 0x00])
+PINGREQ = bytes([0xC0, 0x00])
+
+
+def recv_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError('closed by the broker')
+        buf += chunk
+    return buf
+
+
+def read_connack(sock):
+    pkt = recv_exact(sock, 4)
+    if pkt[0] != 0x20 or pkt[1] != 0x02:
+        raise ConnectionError('not a CONNACK')
+    return pkt[3]
+
+
+class Fleet:
+    """The package user's clients (churn and hold) and two probes; counters behind a lock, a status file."""
+
+    def __init__(self, host, port, user, password, wrong, status, stop, churn=6, hold=2, gap=0.5, probe_pause=0.05):
+        self.host, self.port = host, port
+        self.status, self.stop, self.gap, self.probe_pause = Path(status), Path(stop), gap, probe_pause
+        self.lock = threading.Lock()
+        self.clients = [self._client('churn', i, user, password) for i in range(churn)]
+        self.clients += [self._client('hold', i, user, password) for i in range(hold)]
+        self.clients += [self._client('wrong-password', 0, user, wrong), self._client('anonymous', 0, None, None)]
+        self.last_ok = None
+        self.gaps = []
+
+    @staticmethod
+    def _client(kind, i, user, password):
+        return {'kind': kind, 'id': f'e2e-{kind}-{i}', 'packet': connect_packet(f'e2e-{kind}-{i}', user, password),
+                'attempts': 0, 'ok': 0, 'refused': {}, 'errors': 0, 'drops': 0, 'last_ok': None}
+
+    def stopped(self):
+        return self.stop.exists()
+
+    def _ok(self, c):
+        now = time.time()
+        with self.lock:
+            c['ok'] += 1
+            c['last_ok'] = now
+            if c['kind'] in ('churn', 'hold'):
+                if self.last_ok is not None and now - self.last_ok > self.gap:
+                    self.gaps.append([round(self.last_ok, 3), round(now, 3)])
+                self.last_ok = now
+
+    def _count(self, c, key, rc=None):
+        with self.lock:
+            if key == 'refused':
+                c['refused'][str(rc)] = c['refused'].get(str(rc), 0) + 1
+            else:
+                c[key] += 1
+
+    def run_client(self, c):
+        pause = 0.01 if c['kind'] == 'churn' else 0.05 if c['kind'] == 'hold' else self.probe_pause
+        while not self.stopped():
+            with self.lock:
+                c['attempts'] += 1
+            try:
+                with socket.create_connection((self.host, self.port), timeout=2) as sock:
+                    sock.settimeout(2)
+                    sock.sendall(c['packet'])
+                    rc = read_connack(sock)
+                    if rc != 0:
+                        self._count(c, 'refused', rc)
+                    else:
+                        self._ok(c)
+                        if c['kind'] == 'hold':
+                            self._hold(sock, c)
+                        try:
+                            sock.sendall(DISCONNECT)
+                        except OSError:
+                            pass
+            except (OSError, ConnectionError, ValueError):
+                self._count(c, 'errors')
+            time.sleep(pause)
+
+    def _hold(self, sock, c):
+        """Stay connected (PINGREQ every 0.5 s) until the broker drops the connection or the run stops."""
+        while not self.stopped():
+            time.sleep(0.5)
+            try:
+                sock.sendall(PINGREQ)
+                if recv_exact(sock, 2)[0] != 0xD0:
+                    raise ConnectionError('not a PINGRESP')
+            except (OSError, ConnectionError):
+                self._count(c, 'drops')
+                return
+
+    def snapshot(self):
+        with self.lock:
+            clients = [{k: v for k, v in c.items() if k != 'packet'} for c in self.clients]
+            clients = json.loads(json.dumps(clients))
+            gaps, last_ok = list(self.gaps), self.last_ok
+        pkg = [c for c in clients if c['kind'] in ('churn', 'hold')]
+        probe = {c['kind']: c for c in clients if c['kind'] in ('wrong-password', 'anonymous')}
+        totals = {
+            'package_attempts': sum(c['attempts'] for c in pkg), 'package_ok': sum(c['ok'] for c in pkg),
+            'package_refused': sum(sum(c['refused'].values()) for c in pkg),
+            'package_errors': sum(c['errors'] for c in pkg), 'package_drops': sum(c['drops'] for c in pkg),
+            'package_last_ok': last_ok or 0,
+            'wrong_password_attempts': probe['wrong-password']['attempts'],
+            'wrong_password_accepted': probe['wrong-password']['ok'],
+            'wrong_password_refused': sum(probe['wrong-password']['refused'].values()),
+            'anonymous_attempts': probe['anonymous']['attempts'], 'anonymous_accepted': probe['anonymous']['ok'],
+            'anonymous_refused': sum(probe['anonymous']['refused'].values()),
+        }
+        return {'t': round(time.time(), 3), 'totals': totals, 'gaps': gaps, 'clients': clients}
+
+    def write_status(self):
+        tmp = self.status.with_name(self.status.name + '.tmp')
+        tmp.write_text(json.dumps(self.snapshot(), indent=1))
+        tmp.replace(self.status)
+
+    def run(self, seconds=None):
+        threads = [threading.Thread(target=self.run_client, args=(c,), daemon=True) for c in self.clients]
+        for t in threads:
+            t.start()
+        t0 = time.time()
+        while not self.stopped():
+            self.write_status()
+            if seconds is not None and time.time() - t0 > seconds:
+                self.stop.touch()
+            time.sleep(0.5)
+        for t in threads:
+            t.join(timeout=5)
+        self.write_status()
+
+
+def cmd_clients(a):
+    d = Path(a.dir)
+    Fleet(a.host, a.port, a.user, read_private(d / 'mqtt-password'), read_private(d / 'wrong-password'), a.status,
+          a.stop).run()
+
+
+def load_status(path):
+    return json.loads(Path(path).read_text())
+
+
+def cmd_status(a):
+    print(load_status(a.file)['totals'][a.key])
+
+
+def cmd_delta(a):
+    print(load_status(a.file)['totals'][a.key] - load_status(a.at)['totals'][a.key])
+
+
+def cmd_gap(a):
+    best = 0.0
+    for start, end in load_status(a.file).get('gaps', []):
+        if start <= a.to and end >= a.frm:
+            best = max(best, end - start)
+    print(f'{best:.2f}')
+
+
+# ---- counting ----------------------------------------------------------------------------------------------------
+def private_values(d):
+    out = {}
+    for fname in PRIVATE_FILES:
+        p = Path(d) / fname
+        if p.exists():
+            out[fname] = read_private(p)
+    return out
+
+
+def parse_journal(text):
+    entries = []
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get('MESSAGE', '')
+        if isinstance(msg, list):  # journald hands out a message that is not UTF-8 as a byte array
+            msg = bytes(msg).decode('utf-8', 'replace')
+        entries.append({'t': int(e.get('__REALTIME_TIMESTAMP', 0)), 'msg': msg or '', 'id': e.get('MESSAGE_ID', '')})
+    return entries
+
+
+def journal_entries():
+    r = subprocess.run(['journalctl', '--user', '-u', 'emqx.service', '-o', 'json', '--no-pager'],
+                       capture_output=True, text=True)
+    return parse_journal(r.stdout)
+
+
+def is_listener_stop_result(msg):
+    """The first line of what the unit's listener stop prints, e.g. [{'tcp:default',ok},{'ssl:default',ok},...]."""
+    m = msg.strip()
+    return m.startswith("[{'") and "',ok}" in m
+
+
+def stop_timings(entries):
+    """Per stop of emqx.service: seconds until the listener stop printed its result, and until the unit stopped."""
+    out, cur = [], None
+    for e in entries:
+        msg = e['msg']
+        if e['id'] == MSG_STOPPING or (msg.startswith('Stopping ') and UNIT_DESCRIPTION in msg):
+            cur = {'stopping': e['t'], 'listeners': None}
+        elif cur and cur['listeners'] is None and is_listener_stop_result(msg):
+            cur['listeners'] = e['t']
+        elif cur and (e['id'] == MSG_STOPPED or (msg.startswith('Stopped ') and UNIT_DESCRIPTION in msg)):
+            out.append({'listener_stop_s': None if cur['listeners'] is None else
+                        round((cur['listeners'] - cur['stopping']) / 1e6, 2),
+                        'stop_s': round((e['t'] - cur['stopping']) / 1e6, 2)})
+            cur = None
+    return out
+
+
+def count(entries, log_lines, values, since_us=0):
+    window = [e for e in entries if e['t'] >= since_us]
+    res = {'journal_entries': len(window)}
+    for label, value in values.items():
+        res[f'journal_{label}'] = sum(1 for e in window if value and value in e['msg'])
+        res[f'container_log_{label}'] = sum(1 for line in log_lines if value and value in line)
+    res['authn_crash_lines'] = sum(1 for e in window if 'failed_to_execute' in e['msg'] and 'emqx_authn' in e['msg'])
+    res['listener_stops_by_the_unit'] = sum(1 for e in window if is_listener_stop_result(e['msg']))
+    timings = stop_timings(window)
+    res['stops'] = len(timings)
+    res['stops_with_listener_stop'] = sum(1 for t in timings if t['listener_stop_s'] is not None)
+    ls = [t['listener_stop_s'] for t in timings if t['listener_stop_s'] is not None]
+    st = [t['stop_s'] for t in timings]
+    res['listener_stop_s_median'] = round(statistics.median(ls), 2) if ls else None
+    res['listener_stop_s_max'] = max(ls) if ls else None
+    res['stop_s_median'] = round(statistics.median(st), 2) if st else None
+    res['stop_s_max'] = max(st) if st else None
+    return res
+
+
+def cmd_count(a):
+    values = private_values(a.dir)
+    logs = subprocess.run(['podman', 'logs', 'woow-emqx'], capture_output=True, text=True)
+    res = {'label': a.label, 't': round(time.time(), 3), 'since': a.since}
+    res.update(count(journal_entries(), (logs.stdout + logs.stderr).splitlines(), values, int(a.since * 1e6)))
+    res['journald_suppressed'] = a.suppressed
+    with open(a.out, 'a') as f:
+        f.write(json.dumps(res) + '\n')
+    found = ', '.join(f'{k[len("journal_"):]} {res[k]}' for k in res if k.startswith('journal_') and k != 'journal_entries')
+    in_log = ', '.join(f'{k[len("container_log_"):]} {res[k]}' for k in res if k.startswith('container_log_'))
+    print(f'{a.label}: emqx.service journal entries since {a.since or "the start"} ({res["journal_entries"]}) that hold '
+          f'a generated value: {found}; current container log: {in_log}; crash lines of the authentication hook '
+          f'{res["authn_crash_lines"]}; listener stops by the unit {res["listener_stops_by_the_unit"]}; stops '
+          f'{res["stops"]} (listener stop median {res["listener_stop_s_median"]} s, max {res["listener_stop_s_max"]} s; '
+          f'whole stop median {res["stop_s_median"]} s, max {res["stop_s_max"]} s); journald suppressed '
+          f'{a.suppressed} message(s)')
+
+
+def cmd_expect(a):
+    rows = [r for r in load_jsonl(a.file) if r['label'] == a.label]
+    if not rows:
+        print(f'no count labelled {a.label}')
+        sys.exit(1)
+    got = rows[-1][a.key]
+    ok = got is not None and {'eq': got == a.value, 'le': got <= a.value, 'ge': got >= a.value,
+                              'gt': got > a.value}[a.op]
+    print(f'{a.label}: {a.key} = {got} (want {a.op} {a.value})')
+    sys.exit(0 if ok else 1)
+
+
+# ---- checks ------------------------------------------------------------------------------------------------------
+def load_jsonl(path):
+    p = Path(path)
+    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()] if p.exists() else []
+
+
+def cmd_rec(a):
+    detail = a.detail
+    if a.private:
+        for v in private_values(a.private).values():
+            if v:
+                detail = detail.replace(v, '***')
+    ok = a.rc == 0
+    with open(Path(a.res) / 'checks.jsonl', 'a') as f:
+        f.write(json.dumps({'phase': a.phase, 'name': a.name, 'ok': ok, 'rc': a.rc, 'detail': detail[-1500:]}) + '\n')
+    print(f'{"PASS" if ok else "FAIL"} [{a.phase}] {a.name}')
+    if detail.strip():
+        print('     ' + detail.strip()[-1500:].replace('\n', '\n     '))
+
+
+def cmd_gate(a):
+    failed = [c for c in load_jsonl(Path(a.res) / 'checks.jsonl') if c['phase'] == a.phase and not c['ok']]
+    if failed:
+        print(f'phase {a.phase}: {len(failed)} check(s) failed: ' + '; '.join(c['name'] for c in failed))
+        sys.exit(1)
+
+
+# ---- scrub / summary ---------------------------------------------------------------------------------------------
+def scrub_values(private_dir, derived=True):
+    vals = set(v for v in private_values(private_dir).values() if v)
+    for name in DERIVED_SECRETS if derived else ():
+        for line in (podman_secret(name) or '').splitlines():
+            if len(line.strip()) >= 8:
+                vals.add(line.strip())
+    return sorted(vals, key=len, reverse=True)
+
+
+def scrub_dir(directory, vals):
+    files = changed = left = 0
+    for p in sorted(Path(directory).rglob('*')):
+        if not p.is_file():
+            continue
+        files += 1
+        text = p.read_text(errors='replace')
+        new = text
+        for v in vals:
+            new = new.replace(v, '***')
+        if new != text:
+            changed += 1
+            p.write_text(new)
+        left += sum(new.count(v) for v in vals)
+    return files, changed, left
+
+
+def cmd_scrub(a):
+    vals = scrub_values(a.private, derived=not a.no_podman)
+    files, changed, left = scrub_dir(a.dir, vals)
+    print(f'scrubbed {files} file(s) for {len(vals)} value(s): {changed} changed, {left} occurrence(s) left')
+    if left:
+        sys.exit(1)
+
+
+def cmd_summary(a):
+    res = Path(a.res)
+    checks = load_jsonl(res / 'checks.jsonl')
+    counts = load_jsonl(res / 'counts.jsonl')
+    restarts = load_jsonl(res / 'restarts.jsonl')
+    status = load_status(res / 'clients-status.json') if (res / 'clients-status.json').exists() else {}
+    summary = {'job': a.job, 'run_url': a.run_url, 'checks': len(checks), 'passed': sum(c['ok'] for c in checks),
+               'failed': sum(not c['ok'] for c in checks), 'failed_checks': [c['name'] for c in checks if not c['ok']],
+               'counts': counts, 'restarts': restarts, 'clients': status.get('totals', {}),
+               'gaps': status.get('gaps', [])}
+    (res / 'summary.json').write_text(json.dumps(summary, indent=1))
+    md = [f'## Stop path under load: {a.job}', '', f'{summary["passed"]} of {summary["checks"]} checks passed, '
+          f'{summary["failed"]} failed.', '',
+          '| count | since | MQTT password | wrong password (probe) | dashboard password | node cookie | hook crash lines '
+          '| listener stops by the unit | stops | listener stop median s | stop median s | journald suppressed |',
+          '|---|---|---|---|---|---|---|---|---|---|---|---|']
+    for c in counts:
+        md.append(f'| {c["label"]} | {c["since"] or "start"} | {c.get("journal_mqtt-password")} | '
+                  f'{c.get("journal_wrong-password")} | {c.get("journal_dashboard-password")} | '
+                  f'{c.get("journal_node-cookie")} | {c["authn_crash_lines"]} | {c["listener_stops_by_the_unit"]} | '
+                  f'{c["stops"]} | {c["listener_stop_s_median"]} | {c["stop_s_median"]} | {c["journald_suppressed"]} |')
+    md += ['', 'Journal entries of emqx.service that hold the generated value, counted in-process.']
+    if restarts:
+        md += ['', '| restart | systemctl s | healthy after s | clients back after s | longest login gap s |',
+               '|---|---|---|---|---|']
+        md += [f'| {r["label"]} | {r["restart_s"]} | {r["healthy_s"]} | {r["back_s"]} | {r["gap_s"]} |' for r in restarts]
+    if summary['clients']:
+        md += ['', 'Clients: ' + ', '.join(f'{k} {v}' for k, v in summary['clients'].items() if k != 'package_last_ok')]
+    md += ['', 'Failed checks: ' + ('; '.join(summary['failed_checks']) or 'none')]
+    text = '\n'.join(md) + '\n'
+    print(text)
+    if a.step_summary:
+        with open(a.step_summary, 'a') as f:
+            f.write(text)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('secrets')
+    p.add_argument('--dir', required=True)
+    p.add_argument('--no-podman', action='store_true', help='files only (tests)')
+    p.set_defaults(f=cmd_secrets)
+    p = sub.add_parser('mask')
+    p.add_argument('names', nargs='+')
+    p.set_defaults(f=cmd_mask)
+    p = sub.add_parser('clients')
+    p.add_argument('--dir', required=True)
+    p.add_argument('--host', default='127.0.0.1')
+    p.add_argument('--port', type=int, default=1883)
+    p.add_argument('--user', required=True)
+    p.add_argument('--status', required=True)
+    p.add_argument('--stop', required=True)
+    p.set_defaults(f=cmd_clients)
+    p = sub.add_parser('status')
+    p.add_argument('--file', required=True)
+    p.add_argument('--key', required=True)
+    p.set_defaults(f=cmd_status)
+    p = sub.add_parser('delta')
+    p.add_argument('--file', required=True)
+    p.add_argument('--at', required=True)
+    p.add_argument('--key', required=True)
+    p.set_defaults(f=cmd_delta)
+    p = sub.add_parser('gap')
+    p.add_argument('--file', required=True)
+    p.add_argument('--from', dest='frm', type=float, required=True)
+    p.add_argument('--to', type=float, required=True)
+    p.set_defaults(f=cmd_gap)
+    p = sub.add_parser('count')
+    p.add_argument('--label', required=True)
+    p.add_argument('--dir', required=True)
+    p.add_argument('--out', required=True)
+    p.add_argument('--since', type=float, default=0.0)
+    p.add_argument('--suppressed', type=int, default=0)
+    p.set_defaults(f=cmd_count)
+    p = sub.add_parser('expect')
+    p.add_argument('--file', required=True)
+    p.add_argument('--label', required=True)
+    p.add_argument('--key', required=True)
+    p.add_argument('--op', choices=('eq', 'le', 'ge', 'gt'), required=True)
+    p.add_argument('--value', type=float, required=True)
+    p.set_defaults(f=cmd_expect)
+    p = sub.add_parser('rec')
+    p.add_argument('--res', required=True)
+    p.add_argument('--phase', required=True)
+    p.add_argument('--name', required=True)
+    p.add_argument('--rc', type=int, required=True)
+    p.add_argument('--detail', default='')
+    p.add_argument('--private', default='')
+    p.set_defaults(f=cmd_rec)
+    p = sub.add_parser('gate')
+    p.add_argument('--res', required=True)
+    p.add_argument('--phase', required=True)
+    p.set_defaults(f=cmd_gate)
+    p = sub.add_parser('scrub')
+    p.add_argument('--dir', required=True)
+    p.add_argument('--private', required=True)
+    p.add_argument('--no-podman', action='store_true', help='generated values only (tests)')
+    p.set_defaults(f=cmd_scrub)
+    p = sub.add_parser('summary')
+    p.add_argument('--res', required=True)
+    p.add_argument('--job', required=True)
+    p.add_argument('--run-url', default='')
+    p.add_argument('--step-summary', default='')
+    p.set_defaults(f=cmd_summary)
+    a = ap.parse_args(argv)
+    a.f(a)
+
+
+if __name__ == '__main__':
+    main()

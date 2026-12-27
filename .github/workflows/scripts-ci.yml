@@ -50,6 +50,11 @@ jobs:
       - name: Listener stop before the broker stops (bounded, never fatal)
         run: tests/stop-listeners.sh
 
+      # The helpers of the stop-path run under load (.github/workflows/stop-path-e2e.yml): masking line by line, the
+      # MQTT clients against a stand-in broker in the same process, the in-process counts, the scrub of the results.
+      - name: Helpers of the stop-path run under load
+        run: python3 tests/test_stop_path_e2e.py
+
   ngrok-guard:
     runs-on: ubuntu-24.04
     steps:

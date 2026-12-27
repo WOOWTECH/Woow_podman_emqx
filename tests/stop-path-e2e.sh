@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# tests/stop-path-e2e.sh: emqx.service's stop path under MQTT load, really run (.github/workflows/stop-path-e2e.yml).
+# For a throwaway GitHub-hosted runner only: it installs packages with sudo, enables linger for the runner's user and
+# installs, restarts and upgrades the package there.
+#
+#   tests/stop-path-e2e.sh <phase> [args]
+#
+#   prep                      runner facts, packages (rootless podman 4.9.3), docker.io through a mirror (pinned digests)
+#   userenv                   linger, the user manager and its bus, rootless podman
+#   secrets                   generated throwaway values, masked line by line first; the package's three podman secrets
+#   install <commit>          the package at <commit> from a clone of the public repository (the state before)
+#   clients-start             8 clients of the package's MQTT user that keep reconnecting, and two probes
+#   restarts <n> <label>      n restarts of emqx.service while the clients connect
+#   fix-arrives               remember the moment and the client counters before this checkout acts for the first time
+#   upgrade-rollback          upgrade.sh of this checkout with a full smoke test that fails on purpose: the rollback path
+#   upgrade <label>           upgrade.sh of this checkout; it must succeed
+#   frozen-restart            restart while the broker does not answer: the listener stop fails, the stop must not hang
+#   baseline-upgrade          upgrade.sh of the installed commit again: before the fix, A8 fails on the old lines
+#   assert-fixed | assert-baseline   the verdicts (counts only)
+#   final                     stop the clients, summary, scrub every generated value from the results
+#
+# Environment: E2E_WORK (scratch directory of the run), E2E_REPO_URL (public repository of the commit to install).
+# Nothing secret is printed: values are compared in-process by tests/stop_path_e2e.py, which prints counts only.
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=$(cd "$HERE/.." && pwd -P)
+WORK=${E2E_WORK:?set E2E_WORK to a scratch directory of the runner}
+REPO_URL=${E2E_REPO_URL:-https://github.com/WOOWTECH/Woow_podman_emqx.git}
+RES=$WORK/results
+PRIV=$WORK/private
+FROM=$WORK/from
+STATUS=$WORK/clients-status.json
+QDIR=$HOME/.config/containers/systemd
+UNIT_FILE=$QDIR/emqx.container
+LISTENER_STOP='emqx_listeners:stop_listener'
+
+py() { python3 "$HERE/stop_path_e2e.py" "$@"; }
+say() { printf '\n=== %s\n' "$*"; }
+now() { date +%s.%6N; }
+# check <phase> <name> <command...>: run the command, record PASS or FAIL with its output (scrubbed)
+check() {
+  local phase=$1 name=$2 out rc=0
+  shift 2
+  out=$("$@" 2>&1) || rc=$?
+  py rec --res "$RES" --phase "$phase" --name "$name" --rc "$rc" --detail="$out" --private "$PRIV"
+}
+gate() { py gate --res "$RES" --phase "$1"; }
+log_has() { grep -cF -- "$2" "$1"; } # log_has <file> <fixed string>: prints the number of lines, fails on none
+log_lacks() { if grep -qF -- "$2" "$1"; then echo "found: $2"; return 1; fi; echo "absent: $2"; }
+unit_has_listener_stop() { grep -F 'ExecStop=' "$UNIT_FILE" | grep -cF "$LISTENER_STOP"; }
+unit_lacks_listener_stop() { if grep -qF "$LISTENER_STOP" "$UNIT_FILE"; then echo 'present'; return 1; fi; echo 'absent'; }
+mqtt_user() { sed -n 's/^WOOW_EMQX_MQTT_USER=//p' "$HOME/.config/emqx/emqx.env" | tail -n 1; }
+counter() { py status --file "$STATUS" --key "$1"; }
+counter_is() { local v; v=$(counter "$1"); echo "$1 = $v"; test "$v" "$2" "$3"; } # counter_is <key> <test op> <n>
+# accepted_since_fix <key>: how many logins of that probe the broker accepted since the fix arrived (must be 0)
+accepted_since_fix() {
+  local v
+  v=$(py delta --file "$STATUS" --at "$WORK/status-at-fix.json" --key "$1")
+  echo "$1 since the fix arrived: $v"
+  test "$v" = 0
+}
+mask_derived() { py mask woow-emqx-mqtt-bootstrap woow-emqx-ngrok-authtoken; }
+container_id() { podman container inspect --format '{{.Id}}' woow-emqx 2>/dev/null || echo none; }
+# wait_healthy <seconds>: the broker's own healthcheck passes
+wait_healthy() {
+  local deadline=$((SECONDS + $1))
+  while ((SECONDS < deadline)); do
+    if podman healthcheck run woow-emqx >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  echo "woow-emqx not healthy after $1 s"
+  return 1
+}
+# wait_logins_after <epoch> <seconds>: a package client logged in after that moment
+wait_logins_after() {
+  local deadline=$((SECONDS + $2)) last
+  while ((SECONDS < deadline)); do
+    last=$(counter package_last_ok)
+    if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) else 1)' "$last" "$1"; then return 0; fi
+    sleep 0.5
+  done
+  echo "no login of the package clients after $1 within $2 s"
+  return 1
+}
+elapsed() { python3 -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$1" "$2"; }
+# journald_suppressed: messages of emqx.service that journald dropped (rate limit); the counts are complete when 0
+journald_suppressed() {
+  local n
+  n=$(sudo journalctl --no-pager -o cat -u systemd-journald.service 2>/dev/null | grep -cE 'Suppressed [0-9]+ messages from .*emqx' || true)
+  printf '%s' "${n:-0}"
+}
+count() { # count <label> [since]
+  py count --label "$1" --dir "$PRIV" --out "$RES/counts.jsonl" --since "${2:-0}" --suppressed "$(journald_suppressed)"
+}
+expect() { py expect --file "$RES/counts.jsonl" "$@"; } # expect --label L --key K --op OP --value N
+
+# shellcheck disable=SC2016 # dpkg-query format
+phase_prep() {
+  mkdir -p "$RES" "$PRIV"
+  chmod 700 "$PRIV"
+  say 'runner facts'
+  {
+    printf 'os: %s\n' "$(lsb_release -ds)"
+    printf 'kernel: %s\n' "$(uname -r)"
+    printf 'cpus: %s\n' "$(nproc)"
+    printf 'systemd: %s\n' "$(systemctl --version | head -n 1)"
+    printf 'podman preinstalled: %s\n' "$(dpkg-query -W -f='${Version}' podman 2>/dev/null || echo none)"
+  } | tee "$RES/runner-facts.txt"
+  say 'docker.io pulls try mirror.gcr.io first (rate limits); every image of the package is pinned by digest'
+  sudo mkdir -p /etc/containers/registries.conf.d
+  sudo tee /etc/containers/registries.conf.d/50-e2e-docker-mirror.conf >/dev/null <<'EOF'
+[[registry]]
+prefix = "docker.io"
+location = "docker.io"
+[[registry.mirror]]
+location = "mirror.gcr.io"
+EOF
+  say 'packages: rootless podman with netavark, the user bus'
+  sudo apt-get update -q
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q podman dbus-user-session uidmap slirp4netns passt netavark \
+    aardvark-dns fuse-overlayfs crun catatonit
+  check prep 'podman 4.9 from the Ubuntu archive' bash -c "podman --version | tee /dev/stderr | grep -q ' 4\.9\.'"
+  gate prep
+}
+
+phase_userenv() {
+  local uid user i
+  uid=$(id -u) user=$(id -un)
+  if ! grep -q "^$user:" /etc/subuid || ! grep -q "^$user:" /etc/subgid; then
+    sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$user"
+  fi
+  sudo loginctl enable-linger "$user"
+  for i in $(seq 1 60); do
+    [[ -S /run/user/$uid/systemd/private && -S /run/user/$uid/bus ]] && break
+    if ((i == 30)); then
+      XDG_RUNTIME_DIR=/run/user/$uid systemctl --user daemon-reload || true
+      XDG_RUNTIME_DIR=/run/user/$uid systemctl --user start dbus.socket || true
+    fi
+    sleep 1
+  done
+  export XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+  if [[ -n ${GITHUB_ENV:-} ]]; then
+    printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >>"$GITHUB_ENV"
+  fi
+  check userenv 'the user manager runs with linger (private socket and user bus)' \
+    test -S "/run/user/$uid/systemd/private" -a -S "/run/user/$uid/bus"
+  check userenv 'systemctl --user answers' systemctl --user show -p Version --value
+  podman system migrate >/dev/null 2>&1 || true
+  if ! podman unshare true 2>/dev/null; then
+    sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+  fi
+  check userenv 'rootless podman creates a user namespace' podman unshare true
+  check userenv 'podman runs rootless with netavark' bash -c \
+    "podman info --format '{{.Version.Version}} rootless={{.Host.Security.Rootless}} network={{.Host.NetworkBackend}}' | tee /dev/stderr | grep -q 'rootless=true network=netavark'"
+  check userenv 'the Quadlet user generator is present' test -x /usr/lib/systemd/user-generators/podman-user-generator
+  gate userenv
+}
+
+package_secrets_exist() {
+  local s
+  for s in woow-emqx-mqtt-password woow-emqx-dashboard-password woow-emqx-node-cookie; do
+    podman secret exists "$s" || return 1
+    echo "$s exists"
+  done
+}
+
+phase_secrets() {
+  say 'generated throwaway values (masked before use); install.sh keeps existing secrets'
+  py secrets --dir "$PRIV"
+  check secrets 'the package secrets exist before the install' package_secrets_exist
+  gate secrets
+}
+
+phase_install() {
+  local commit=${1:?usage: install <commit>} rc=0
+  say "the state before: the package at $commit"
+  git clone --quiet "$REPO_URL" "$FROM"
+  git -C "$FROM" -c advice.detachedHead=false checkout --quiet --detach "$commit"
+  check install "checkout at $commit" test "$(git -C "$FROM" rev-parse HEAD)" = "$commit"
+  (cd "$FROM" && scripts/install.sh --accept-defaults) >"$RES/install-before.log" 2>&1 || rc=$?
+  mask_derived
+  tail -n 25 "$RES/install-before.log"
+  check install "install.sh at ${commit:0:12} with its smoke test" bash -c \
+    "test $rc = 0 && grep -F 'is installed and healthy' '$RES/install-before.log'"
+  check install 'the installed emqx.container has no listener stop (the state before)' unit_lacks_listener_stop
+  gate install
+}
+
+phase_clients_start() {
+  local i
+  say 'MQTT clients: 6 log in and disconnect at once, 2 stay connected; a wrong-password probe and an anonymous probe'
+  rm -f "$WORK/clients.stop"
+  setsid nohup python3 "$HERE/stop_path_e2e.py" clients --dir "$PRIV" --user "$(mqtt_user)" --status "$STATUS" \
+    --stop "$WORK/clients.stop" </dev/null >"$RES/clients.log" 2>&1 &
+  for i in $(seq 1 60); do
+    if [[ -s $STATUS ]] && (($(counter package_ok 2>/dev/null || echo 0) > 100)); then break; fi
+    sleep 1
+  done
+  sleep 3
+  check clients 'the package clients log in (CONNACK 0)' counter_is package_ok -gt 100
+  check clients 'a wrong password is refused' counter_is wrong_password_refused -gt 0
+  check clients 'a login without credentials is refused' counter_is anonymous_refused -gt 0
+  check clients 'the running broker accepts no wrong password' counter_is wrong_password_accepted -eq 0
+  check clients 'the running broker accepts no login without credentials' counter_is anonymous_accepted -eq 0
+  gate clients
+}
+
+# one_restart <label>: systemctl --user restart emqx.service, then health and the clients' next login
+one_restart() {
+  local label=$1 t0 t1 t2 t3 rc=0 old new gap
+  old=$(container_id)
+  t0=$(now)
+  systemctl --user restart emqx.service || rc=$?
+  t1=$(now)
+  wait_healthy 240 || true
+  t2=$(now)
+  wait_logins_after "$t1" 120 || true
+  t3=$(now)
+  new=$(container_id)
+  gap=$(py gap --file "$STATUS" --from "$t0" --to "$t3")
+  printf '{"label": "%s", "rc": %s, "restart_s": %s, "healthy_s": %s, "back_s": %s, "gap_s": %s}\n' "$label" "$rc" \
+    "$(elapsed "$t0" "$t1")" "$(elapsed "$t0" "$t2")" "$(elapsed "$t0" "$t3")" "$gap" >>"$RES/restarts.jsonl"
+  check restarts "$label: systemctl --user restart emqx.service succeeded ($(elapsed "$t0" "$t1") s)" test "$rc" = 0
+  check restarts "$label: a new broker container runs" test "$old" != "$new"
+  check restarts "$label: the broker is healthy again" wait_healthy 5
+  check restarts "$label: the clients log in again" wait_logins_after "$t1" 5
+}
+
+phase_restarts() {
+  local n=${1:?usage: restarts <n> <label>} label=${2:?usage: restarts <n> <label>} i t
+  t=$(now)
+  for i in $(seq 1 "$n"); do
+    say "restart $i of $n ($label) while the clients connect"
+    one_restart "$label-$i"
+    sleep 5
+  done
+  count "restarts-$label" "$t"
+  gate restarts
+}
+
+phase_fix_arrives() {
+  now >"$WORK/fix-arrived"
+  cp "$STATUS" "$WORK/status-at-fix.json"
+  say "this checkout acts from $(cat "$WORK/fix-arrived") on"
+}
+
+phase_upgrade_rollback() {
+  local dir=$WORK/pr-forced t rc=0
+  say "upgrade.sh of this checkout, whose full smoke test fails on purpose: the rollback restarts the saved units"
+  rm -rf "$dir"
+  cp -a "$REPO" "$dir"
+  cat >"$dir/tests/smoke.sh" <<EOF
+#!/usr/bin/env bash
+# e2e: the full smoke test fails on purpose, so that upgrade.sh rolls back; the rollback's --quick check is the real one.
+for a in "\$@"; do [[ \$a == --quick ]] && exec "$REPO/tests/smoke.sh" "\$@"; done
+echo 'FAIL e2e: the full smoke test fails on purpose (rollback test)'
+exit 1
+EOF
+  chmod +x "$dir/tests/smoke.sh"
+  t=$(now)
+  (cd "$dir" && scripts/upgrade.sh) >"$RES/upgrade-rollback.log" 2>&1 || rc=$?
+  mask_derived
+  tail -n 30 "$RES/upgrade-rollback.log"
+  check rollback 'upgrade.sh failed and rolled back to the previous version' bash -c \
+    "test $rc != 0 && grep -F 'upgrade failed and was rolled back; the previous version is running again' '$RES/upgrade-rollback.log'"
+  check rollback 'the rollback stopped the MQTT listeners before it restarted the saved units' \
+    log_has "$RES/upgrade-rollback.log" 'stopped the MQTT listeners of woow-emqx first'
+  check rollback 'the saved emqx.container is back (no listener stop of its own)' unit_lacks_listener_stop
+  check rollback 'the broker is healthy after the rollback' wait_healthy 120
+  check rollback 'the clients log in after the rollback' wait_logins_after "$(now)" 60
+  count rollback "$t"
+  check rollback 'no journal entry holds the MQTT password since this upgrade started' \
+    expect --label rollback --key journal_mqtt-password --op eq --value 0
+  check rollback 'no journal entry holds the probe'"'"'s wrong password since this upgrade started' \
+    expect --label rollback --key journal_wrong-password --op eq --value 0
+  gate rollback
+}
+
+phase_upgrade() {
+  local label=${1:?usage: upgrade <label>} t rc=0 earlier=0
+  say "upgrade.sh of this checkout ($label)"
+  # Password lines that earlier broker runs left in the journal (the state before wrote them under load).
+  py count --label "earlier-$label" --dir "$PRIV" --out "$WORK/counts-earlier.jsonl" >/dev/null
+  if py expect --file "$WORK/counts-earlier.jsonl" --label "earlier-$label" --key journal_mqtt-password --op gt --value 0; then
+    earlier=1
+  fi
+  t=$(now)
+  (cd "$REPO" && scripts/upgrade.sh) >"$RES/upgrade-$label.log" 2>&1 || rc=$?
+  mask_derived
+  tail -n 30 "$RES/upgrade-$label.log"
+  check "upgrade-$label" 'upgrade.sh succeeded (no rollback)' bash -c \
+    "test $rc = 0 && grep -F 'upgrade complete' '$RES/upgrade-$label.log'"
+  check "upgrade-$label" 'no rollback' log_lacks "$RES/upgrade-$label.log" 'rolling back'
+  check "upgrade-$label" 'A8 passed on the journal since this upgrade started' \
+    log_has "$RES/upgrade-$label.log" 'PASS A8 no secret in the emqx.service journal since'
+  if ((earlier)); then
+    check "upgrade-$label" 'the password lines of earlier broker runs are a WARN, not a failure' \
+      log_has "$RES/upgrade-$label.log" 'WARN A8 a password appears in the emqx.service journal of an earlier broker run'
+  fi
+  check "upgrade-$label" 'the installed emqx.container stops the listeners first' unit_has_listener_stop
+  check "upgrade-$label" 'the broker is healthy' wait_healthy 120
+  check "upgrade-$label" 'the clients log in' wait_logins_after "$(now)" 60
+  count "upgrade-$label" "$t"
+  check "upgrade-$label" 'no journal entry holds the MQTT password since this upgrade started' \
+    expect --label "upgrade-$label" --key journal_mqtt-password --op eq --value 0
+  gate "upgrade-$label"
+}
+
+# frozen-restart: SIGSTOP the broker's Erlang VM, then restart. The listener stop cannot reach the node and fails or
+# times out; the stop must still finish (ExecStop=-, bounded) and the next broker must come up.
+phase_frozen_restart() {
+  local t0 t1 rc=0 frozen old new
+  say 'restart while the broker does not answer (its Erlang VM is stopped with SIGSTOP)'
+  old=$(container_id)
+  # shellcheck disable=SC2016 # runs in the container
+  frozen=$(podman exec woow-emqx sh -c 'for p in /proc/[0-9]*; do if [ "$(cat "$p/comm" 2>/dev/null)" = beam.smp ]; then kill -STOP "${p#/proc/}" && grep "^State:" "$p/status"; fi; done' 2>&1 || true)
+  check frozen 'the broker VM is stopped (SIGSTOP)' grep -q 'T (stopped)' <<<"$frozen"
+  t0=$(now)
+  timeout 300 systemctl --user restart emqx.service || rc=$?
+  t1=$(now)
+  new=$(container_id)
+  printf '{"label": "frozen", "rc": %s, "restart_s": %s, "healthy_s": null, "back_s": null, "gap_s": null}\n' "$rc" \
+    "$(elapsed "$t0" "$t1")" >>"$RES/restarts.jsonl"
+  check frozen "systemctl --user restart finished ($(elapsed "$t0" "$t1") s) and succeeded" test "$rc" = 0
+  check frozen 'the restart took less than 150 s (the listener stop is bounded)' python3 -c \
+    'import sys; d = float(sys.argv[2]) - float(sys.argv[1]); print(f"{d:.1f} s"); sys.exit(0 if d < 150 else 1)' "$t0" "$t1"
+  check frozen 'a new broker container runs' test "$old" != "$new"
+  check frozen 'the new broker is healthy' wait_healthy 240
+  check frozen 'the clients log in again' wait_logins_after "$t1" 120
+  count frozen "$t0"
+  gate frozen
+}
+
+phase_baseline_upgrade() {
+  local rc=0
+  say 'upgrade.sh of the installed commit again, after the restarts (before the fix: A8 counts the whole journal)'
+  (cd "$FROM" && scripts/upgrade.sh) >"$RES/upgrade-baseline.log" 2>&1 || rc=$?
+  mask_derived
+  tail -n 30 "$RES/upgrade-baseline.log"
+  printf '%s\n' "$rc" >"$WORK/baseline-upgrade.rc"
+  check baseline-upgrade 'the broker is healthy afterwards' wait_healthy 240
+  gate baseline-upgrade
+}
+
+phase_assert_baseline() {
+  local rc
+  say 'verdict: the commit before the fix, under the same load'
+  count baseline-end
+  check baseline 'the defect reproduces: journal entries with the MQTT password after the restarts' \
+    expect --label restarts-baseline --key journal_mqtt-password --op gt --value 0
+  check baseline 'they are crash lines of the authentication hook' \
+    expect --label restarts-baseline --key authn_crash_lines --op gt --value 0
+  rc=$(cat "$WORK/baseline-upgrade.rc")
+  check baseline 'upgrade.sh of the same commit then fails A8 on those lines and rolls back' bash -c \
+    "test $rc != 0 && grep -F 'FAIL A8 the MQTT password appears in' '$RES/upgrade-baseline.log' && grep -F 'upgrade failed and was rolled back' '$RES/upgrade-baseline.log'"
+  check baseline 'journald suppressed no message of emqx.service (the counts are complete)' \
+    expect --label baseline-end --key journald_suppressed --op eq --value 0
+  info_accepted
+  gate baseline
+}
+
+# info_accepted: logins with a wrong password or without credentials that the broker accepted in the whole run
+info_accepted() {
+  local w a
+  w=$(counter wrong_password_accepted) a=$(counter anonymous_accepted)
+  py rec --res "$RES" --phase info --name "logins the broker accepted in the whole run: wrong password $w, without credentials $a" --rc 0
+}
+
+container_log_clean() {
+  expect --label since-fix --key container_log_mqtt-password --op eq --value 0 &&
+    expect --label since-fix --key container_log_wrong-password --op eq --value 0
+}
+
+phase_assert_fixed() {
+  local t
+  t=$(cat "$WORK/fix-arrived")
+  say "verdict: since this checkout acted for the first time ($t)"
+  count since-fix "$t"
+  count whole-run
+  check fixed 'no journal entry holds the MQTT password since the fix arrived' \
+    expect --label since-fix --key journal_mqtt-password --op eq --value 0
+  check fixed 'no journal entry holds the probe'"'"'s wrong password since the fix arrived' \
+    expect --label since-fix --key journal_wrong-password --op eq --value 0
+  check fixed 'no journal entry holds the dashboard password since the fix arrived' \
+    expect --label since-fix --key journal_dashboard-password --op eq --value 0
+  check fixed 'no crash line of the authentication hook since the fix arrived' \
+    expect --label since-fix --key authn_crash_lines --op eq --value 0
+  check fixed 'the current container log holds no generated password' container_log_clean
+  check fixed 'the unit stopped the listeners first in at least 7 stops (upgrade, rollback test, 5 restarts)' \
+    expect --label since-fix --key listener_stops_by_the_unit --op ge --value 7
+  check fixed 'no login with a wrong password accepted since the fix arrived' accepted_since_fix wrong_password_accepted
+  check fixed 'no login without credentials accepted since the fix arrived' accepted_since_fix anonymous_accepted
+  check fixed 'journald suppressed no message of emqx.service (the counts are complete)' \
+    expect --label whole-run --key journald_suppressed --op eq --value 0
+  info_accepted
+  gate fixed
+}
+
+phase_final() {
+  mkdir -p "$RES" "$PRIV"
+  touch "$WORK/clients.stop"
+  sleep 3
+  [[ ! -f $STATUS ]] || cp "$STATUS" "$RES/clients-status.json"
+  {
+    podman ps -a --format '{{.Names}} {{.Image}} {{.Status}}' 2>&1
+    systemctl --user show -p ActiveState -p SubState -p NRestarts -p InactiveExitTimestamp emqx.service 2>&1
+  } >"$RES/state.txt" || true
+  cp "$UNIT_FILE" "$RES/emqx.container.installed" 2>/dev/null || true
+  say 'results are scrubbed of every generated value before upload (journals are not uploaded)'
+  py scrub --dir "$RES" --private "$PRIV"
+  py summary --res "$RES" --job "${E2E_JOB:-stop-path}" --run-url "${RUN_URL:-}" --step-summary "${GITHUB_STEP_SUMMARY:-}"
+}
+
+main() {
+  local phase=${1:?usage: tests/stop-path-e2e.sh <phase> [args]}
+  shift
+  mkdir -p "$RES" "$PRIV"
+  chmod 700 "$PRIV"
+  case $phase in
+    prep | userenv | secrets | install | restarts | upgrade | final) "phase_$phase" "$@" ;;
+    clients-start) phase_clients_start ;;
+    fix-arrives) phase_fix_arrives ;;
+    upgrade-rollback) phase_upgrade_rollback ;;
+    frozen-restart) phase_frozen_restart ;;
+    baseline-upgrade) phase_baseline_upgrade ;;
+    assert-fixed) phase_assert_fixed ;;
+    assert-baseline) phase_assert_baseline ;;
+    *) echo "unknown phase $phase" >&2; exit 2 ;;
+  esac
+}
+main "$@"

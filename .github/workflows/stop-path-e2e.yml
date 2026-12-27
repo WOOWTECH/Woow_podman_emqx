@@ -1,0 +1,135 @@
+name: Stop path under load (e2e)
+# emqx.service's stop path while MQTT clients keep connecting, really run on throwaway GitHub-hosted Ubuntu 24.04
+# runners: rootless Podman 4.9.3 + Quadlet under systemd --user with linger (tests/stop-path-e2e.sh).
+#   baseline  main 25a2352, before the fix: 5 restarts and upgrade.sh under the load; the defect must reproduce.
+#   fixed     the state before (main 25a2352, or 937ab4b), 2 restarts under its own unit (password lines of earlier
+#             runs in the journal), upgrade.sh of this branch with a full smoke test that fails on purpose (the
+#             rollback), the real upgrade.sh, 5 restarts, upgrade.sh again, a restart while the broker does not
+#             answer; no password in the journal from the first act of this branch on.
+# Public sources only (this repository, images pinned by digest); throwaway generated credentials, masked line by
+# line before use; the artifact holds counts, check results and script logs (scrubbed), never a journal.
+on:
+  push:
+    branches: [fix/no-password-in-logs-20261228]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stop-path-e2e-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    name: baseline (main 25a2352, before the fix)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      E2E_JOB: baseline main 25a2352
+      E2E_FROM: 25a2352d24a7973b200a1abdfa431c87ecfe1fe5
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "E2E_WORK=$RUNNER_TEMP/stop-path" >> "$GITHUB_ENV"
+      - name: Runner packages (rootless podman 4.9.3)
+        timeout-minutes: 15
+        run: tests/stop-path-e2e.sh prep
+      - name: systemd --user with linger, rootless podman
+        run: tests/stop-path-e2e.sh userenv
+      - name: Generated throwaway credentials (masked first)
+        run: tests/stop-path-e2e.sh secrets
+      - name: Install main 25a2352
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh install "$E2E_FROM"
+      - name: MQTT clients that keep reconnecting
+        run: tests/stop-path-e2e.sh clients-start
+      - name: 5 restarts of emqx.service under load
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh restarts 5 baseline
+      - name: upgrade.sh of main again
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh baseline-upgrade
+      - name: Verdict (the defect reproduces before the fix)
+        run: tests/stop-path-e2e.sh assert-baseline
+      - name: Summary and scrub
+        if: always()
+        run: tests/stop-path-e2e.sh final
+      - name: Keep the results (counts, checks, script logs; no journal)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stop-path-baseline
+          path: ${{ runner.temp }}/stop-path/results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  fixed:
+    name: fixed (from ${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main 25a2352
+            from: 25a2352d24a7973b200a1abdfa431c87ecfe1fe5
+            slug: main-25a2352
+          - name: 937ab4b
+            from: 937ab4b15fb7d33ce89befa988cde3d1db4741b8
+            slug: 937ab4b
+    env:
+      E2E_JOB: fixed from ${{ matrix.name }}
+      E2E_FROM: ${{ matrix.from }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "E2E_WORK=$RUNNER_TEMP/stop-path" >> "$GITHUB_ENV"
+      - name: Runner packages (rootless podman 4.9.3)
+        timeout-minutes: 15
+        run: tests/stop-path-e2e.sh prep
+      - name: systemd --user with linger, rootless podman
+        run: tests/stop-path-e2e.sh userenv
+      - name: Generated throwaway credentials (masked first)
+        run: tests/stop-path-e2e.sh secrets
+      - name: Install the state before (${{ matrix.name }})
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh install "$E2E_FROM"
+      - name: MQTT clients that keep reconnecting
+        run: tests/stop-path-e2e.sh clients-start
+      - name: 2 restarts under the unit of the state before (password lines of earlier runs)
+        timeout-minutes: 15
+        run: tests/stop-path-e2e.sh restarts 2 before
+      - name: From here on this branch acts
+        run: tests/stop-path-e2e.sh fix-arrives
+      - name: upgrade.sh of this branch with a failing smoke test (the rollback path)
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh upgrade-rollback
+      - name: upgrade.sh of this branch
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh upgrade fix
+      - name: 5 restarts of emqx.service under load
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh restarts 5 fixed
+      - name: upgrade.sh of this branch again (nothing to change)
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh upgrade again
+      - name: A restart while the broker does not answer
+        timeout-minutes: 15
+        run: tests/stop-path-e2e.sh frozen-restart
+      - name: Verdict (no password in the journal since this branch acted)
+        run: tests/stop-path-e2e.sh assert-fixed
+      - name: Summary and scrub
+        if: always()
+        run: tests/stop-path-e2e.sh final
+      - name: Keep the results (counts, checks, script logs; no journal)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stop-path-fixed-${{ matrix.slug }}
+          path: ${{ runner.temp }}/stop-path/results/
+          retention-days: 7
+          if-no-files-found: warn
