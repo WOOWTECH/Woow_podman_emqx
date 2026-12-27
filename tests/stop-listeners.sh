@@ -3,11 +3,16 @@
 # last when it shuts down and logs the password of a client that authenticates in that window; tests/smoke.sh's A8
 # then failed and scripts/upgrade.sh rolled back.
 #
-#   - scripts/common.sh app_stop_listeners (the rollback of scripts/upgrade.sh uses it) makes the call the unit's
-#     ExecStop= makes, is bounded (a podman exec that hangs, even one that ignores SIGTERM, is given up after 20 s and
-#     killed 5 s later), never fatal (a failing call only warns, also under set -e) and silent when the broker does
-#     not run;
-#   - scripts/upgrade.sh stops the listeners before its rollback restarts the saved units.
+#   - scripts/common.sh: app_stop_listeners makes the call the unit's ExecStop= makes, is bounded (a podman exec that
+#     hangs, even one that ignores SIGTERM, is given up after 20 s and killed 5 s later), never fatal (a failing call
+#     only warns, also under set -e), silent when the broker does not run, and only says what it would do under
+#     QL_DRY_RUN=1; app_listeners_back opens the listeners again when the broker that ran before a failed stop or
+#     restart still runs (and stays out of the way when that broker is gone or was replaced); app_broker_id;
+#   - every place where a package script stops or restarts the broker calls app_stop_listeners shortly before (the
+#     installed unit can be older than the unit's own listener stop): the cold backup that scripts/upgrade.sh --cold
+#     takes before it installs the new units, a cold restore, an uninstall, the rollback of scripts/upgrade.sh, the
+#     cutover and the rollback of scripts/migrate-legacy.sh; where the broker must go on serving after a failed stop or
+#     restart, app_listeners_back follows it.
 # The unit side (one ExecStop=, its place in the generated emqx.service, the time budget) is in tests/dryrun.local.sh.
 #
 # podman is a stand-in on PATH: no container is created and no unit is touched. Two tests wait for the time bound
@@ -28,8 +33,9 @@ die_t() { printf 'ASSERTION FAILED: %s\n' "$*" >&2; exit 1; }
 has() { [[ $1 == *"$2"* ]] || die_t "${3:-output} lacks [$2] in:"$'\n'"$1"; }
 hasnt() { [[ $1 != *"$2"* ]] || die_t "${3:-output} must not contain [$2] in:"$'\n'"$1"; }
 
-# write_podman_stub <dir>: STUB_RUNNING (true | false | none = no such container) answers `podman container inspect`;
-# STUB_EXEC (ok | fail | hang | ignore-term) decides what `podman exec` does. Every call is appended to $STUB_CALLS.
+# write_podman_stub <dir>: STUB_RUNNING (true | false | none = no such container) and STUB_ID (default cid-1) answer
+# `podman container inspect`; STUB_EXEC (ok | partial | fail | hang | ignore-term) decides what `podman exec` does.
+# Every call is appended to $STUB_CALLS.
 write_podman_stub() {
   mkdir -p "$1"
   cat >"$1/podman" <<'PODMAN'
@@ -39,10 +45,15 @@ printf '%s\n' "$*" >>"$STUB_CALLS"
 case ${1:-} in
   container)
     [[ ${STUB_RUNNING:-true} == none ]] && { echo 'Error: no such container woow-emqx' >&2; exit 125; }
-    printf '%s\n' "${STUB_RUNNING:-true}" ;;
+    if [[ $* == *'.Id'* ]]; then
+      printf '%s %s\n' "${STUB_RUNNING:-true}" "${STUB_ID:-cid-1}"
+    else
+      printf '%s\n' "${STUB_RUNNING:-true}"
+    fi ;;
   exec)
     case ${STUB_EXEC:-ok} in
       ok) echo "[{'tcp:default',ok},{'ws:default',ok}]" ;;
+      partial) echo "[{'tcp:default',ok},{'ws:default',{error,{failed_to_start,\"ws:default(0.0.0.0:8083) : eaddrinuse\"}}}]" ;;
       fail) echo "Node 'emqx@127.0.0.1' not responding to pings." >&2; exit 1 ;;
       hang) exec sleep 300 ;;
       ignore-term) trap '' TERM; sleep 300 ;;
@@ -52,9 +63,9 @@ PODMAN
   chmod +x "$1/podman"
 }
 
-# call_helper: app_stop_listeners from scripts/common.sh, sourced the way the scripts source it, under set -euo
-# pipefail like scripts/upgrade.sh. Prints the helper's log, then "after rc=<n>" from the line that follows the call.
-call_helper() {
+# helper <shell code>: run the code after sourcing scripts/common.sh the way the scripts source it, under set -euo
+# pipefail like the scripts. Prints the helpers' log, then "after rc=<n>" from the line that follows the code.
+helper() {
   (
     set -euo pipefail
     # shellcheck source=../scripts/lib/quadlet-lib.sh
@@ -62,14 +73,32 @@ call_helper() {
     # shellcheck source=../scripts/common.sh
     . "$REPO/scripts/common.sh"
     export QL_LOG_PREFIX=upgrade.sh
-    app_stop_listeners
-    echo "after rc=$?"
+    rc=0
+    eval "$1" || rc=$?
+    echo "after rc=$rc"
   ) 2>&1
 }
+call_helper() { helper app_stop_listeners; }
 
 unit_eval() { sed -nE 's|^ExecStop=-/usr/bin/timeout --kill-after=5 20 /usr/bin/podman exec woow-emqx /opt/emqx/bin/emqx eval "(.*)"$|\1|p' "$REPO/quadlet/emqx.container"; }
+start_eval() { (. "$REPO/scripts/common.sh"; printf '%s' "$EMQX_START_LISTENERS_EVAL"); }
+execs() { grep '^exec ' "$STUB_CALLS" || true; }
 
-# ---- tests ------------------------------------------------------------------------------------
+# line_of <file> <fixed string> [nth]: the line number of the nth line (default the first) that holds the string
+line_of() { grep -nF -- "$2" "$REPO/$1" | sed -n "${3:-1}p" | cut -d: -f1; }
+# in_order <file> <fixed string>...: each string's first line comes after the previous one's
+in_order() {
+  local f=$1 prev=0 prev_s='' s n
+  shift
+  for s in "$@"; do
+    n=$(line_of "$f" "$s")
+    [[ -n $n ]] || die_t "$f has no line with [$s]"
+    ((n > prev)) || die_t "$f: [$s] (line $n) must come after [$prev_s] (line $prev)"
+    prev=$n prev_s=$s
+  done
+}
+
+# ---- the helpers --------------------------------------------------------------------------------
 
 # The unit's stop path and the helper make the same call, with the same bound.
 # shellcheck disable=SC2016 # the helper's literal command line is searched for
@@ -80,8 +109,10 @@ t_the_unit_and_the_helper_make_the_same_call() {
   # shellcheck source=../scripts/common.sh
   helper_call=$(. "$REPO/scripts/common.sh"; printf '%s' "$EMQX_STOP_LISTENERS_EVAL")
   [[ $helper_call == "$unit_call" ]] || die_t "different calls: unit [$unit_call], scripts/common.sh [$helper_call]"
-  grep -qF 'timeout --kill-after=5 20 podman exec woow-emqx /opt/emqx/bin/emqx eval "$EMQX_STOP_LISTENERS_EVAL"' \
-    "$REPO/scripts/common.sh" || die_t "app_stop_listeners does not use the unit's bound (timeout --kill-after=5 20)"
+  grep -qF '_app_emqx_eval() { timeout --kill-after=5 20 podman exec "$1" /opt/emqx/bin/emqx eval "$2" 2>&1; }' \
+    "$REPO/scripts/common.sh" || die_t "_app_emqx_eval does not use the unit's bound (timeout --kill-after=5 20)"
+  [[ $(grep -c '_app_emqx_eval "$c" "$EMQX_\(STOP\|START\)_LISTENERS_EVAL"' "$REPO/scripts/common.sh") == 2 ]] \
+    || die_t "app_stop_listeners and app_listeners_back must both make their call through _app_emqx_eval"
 }
 
 # A running broker: one podman exec with exactly that call, an info line, return 0.
@@ -95,11 +126,20 @@ t_a_running_broker_gets_its_listeners_stopped() {
   grep -qxF -- "$want" "$STUB_CALLS" || die_t "podman exec was not called with the unit's call; calls:"$'\n'"$(cat "$STUB_CALLS")"
 }
 
-# A call that fails (the node does not answer) only warns: the restart goes on.
+# The container is a parameter (scripts/migrate-legacy.sh stops the legacy container).
+t_the_container_is_a_parameter() {
+  export STUB_RUNNING=true STUB_EXEC=ok
+  OUT=$(helper 'app_stop_listeners woow-emqx-legacy-x')
+  has "$OUT" "stopped the MQTT listeners of woow-emqx-legacy-x first"
+  [[ $(execs) == "exec woow-emqx-legacy-x /opt/emqx/bin/emqx eval $(unit_eval)" ]] \
+    || die_t "unexpected podman exec calls:"$'\n'"$(execs)"
+}
+
+# A call that fails (the node does not answer) only warns: the stop goes on.
 t_a_failing_call_warns_and_the_caller_goes_on() {
   export STUB_RUNNING=true STUB_EXEC=fail
   OUT=$(call_helper)
-  has "$OUT" "upgrade.sh: WARNING: could not stop the MQTT listeners of woow-emqx first (continuing with the restart)"
+  has "$OUT" "upgrade.sh: WARNING: could not stop the MQTT listeners of woow-emqx first (the stop goes on)"
   has "$OUT" "after rc=0"
   hasnt "$OUT" "not responding to pings" "the helper's log (podman's own output is not shown)"
 }
@@ -134,21 +174,138 @@ t_no_running_broker_means_no_call_and_no_message() {
     export STUB_RUNNING=$state STUB_EXEC=fail
     OUT=$(call_helper)
     [[ $OUT == 'after rc=0' ]] || die_t "STUB_RUNNING=$state: unexpected output:"$'\n'"$OUT"
-    if grep -q '^exec ' "$STUB_CALLS"; then die_t "STUB_RUNNING=$state: podman exec was called"; fi
+    [[ -z $(execs) ]] || die_t "STUB_RUNNING=$state: podman exec was called"
   done
 }
 
+# --dry-run (uninstall.sh): it says what it would do and calls nothing.
+t_a_dry_run_only_says_what_it_would_do() {
+  export STUB_RUNNING=true STUB_EXEC=ok QL_DRY_RUN=1
+  OUT=$(call_helper)
+  has "$OUT" "upgrade.sh: [dry-run] would stop the MQTT listeners of woow-emqx first"
+  has "$OUT" "after rc=0"
+  [[ -z $(execs) ]] || die_t "podman exec was called under QL_DRY_RUN=1"
+}
+
+# app_broker_id: the ID while the container runs, nothing when it is stopped or missing, never fatal.
+# shellcheck disable=SC2016 # code for helper, expanded there
+t_the_broker_id_is_known_only_while_it_runs() {
+  export STUB_RUNNING=true STUB_ID=cid-77
+  OUT=$(helper 'printf "id=[%s]\n" "$(app_broker_id)"')
+  has "$OUT" "id=[cid-77]"
+  local state
+  for state in false none; do
+    export STUB_RUNNING=$state
+    OUT=$(helper 'printf "id=[%s]\n" "$(app_broker_id)"')
+    has "$OUT" "id=[]"
+    has "$OUT" "after rc=0"
+  done
+}
+
+# The broker that ran before a failed stop or restart still runs: its listeners are opened again.
+t_listeners_back_reopens_the_broker_that_still_runs() {
+  export STUB_RUNNING=true STUB_ID=cid-1 STUB_EXEC=ok
+  OUT=$(helper 'app_listeners_back cid-1')
+  has "$OUT" "upgrade.sh: WARNING: woow-emqx was not stopped: it still runs, and its MQTT listeners are open again"
+  has "$OUT" "after rc=0"
+  [[ $(execs) == "exec woow-emqx /opt/emqx/bin/emqx eval $(start_eval)" ]] \
+    || die_t "unexpected podman exec calls:"$'\n'"$(execs)"
+  # what `emqx ctl listeners start <id>` does, for every enabled listener that does not run
+  has "$(start_eval)" 'emqx_listeners:start_listener(Id)} || {Id, #{enable := true, running := false}} <- emqx_listeners:list()]'
+}
+
+# A listener that could not be started again, or a call that fails, is reported: return 1, never fatal.
+t_listeners_back_reports_what_it_could_not_open() {
+  local mode
+  for mode in partial fail; do
+    : >"$STUB_CALLS"
+    export STUB_RUNNING=true STUB_ID=cid-1 STUB_EXEC=$mode
+    OUT=$(helper 'app_listeners_back cid-1')
+    has "$OUT" "woow-emqx was not stopped: it still runs, and its MQTT listeners could not all be opened again"
+    has "$OUT" "after rc=1"
+    hasnt "$OUT" "eaddrinuse" "the helper's log (the call's result is not shown)"
+  done
+}
+
+# The broker is gone (stopped), was replaced (another ID) or the ID is unknown: nothing to open, no message.
+t_listeners_back_leaves_a_stopped_or_replaced_broker_alone() {
+  local case_
+  for case_ in 'false cid-1 cid-1' 'none cid-1 cid-1' 'true cid-2 cid-1' 'true cid-1 -'; do
+    read -r STUB_RUNNING STUB_ID before <<<"$case_"
+    [[ $before != - ]] || before=''
+    export STUB_RUNNING STUB_ID STUB_EXEC=ok
+    : >"$STUB_CALLS"
+    OUT=$(helper "app_listeners_back '$before'")
+    [[ $OUT == 'after rc=0' ]] || die_t "[$case_]: unexpected output:"$'\n'"$OUT"
+    [[ -z $(execs) ]] || die_t "[$case_]: podman exec was called"
+  done
+}
+
+# ---- the scripts --------------------------------------------------------------------------------
+
+# Every place where a package script stops or restarts the broker calls app_stop_listeners shortly before. The one
+# exception is uninstall.sh's ql_uninstall_units --purge: it runs after that script's own stop (checked below).
+# shellcheck disable=SC2016 # the scripts' literal code is searched for
+t_every_broker_stop_in_the_scripts_stops_the_listeners_first() {
+  local f n line prev found=0
+  while IFS=: read -r f n line; do
+    found=$((found + 1))
+    [[ $line == *'ql_uninstall_units "$APP" --purge'* ]] && continue
+    prev=$(sed -n "$((n > 8 ? n - 8 : 1)),$((n - 1))p" "$f")
+    grep -q 'app_stop_listeners' <<<"$prev" || die_t "${f#"$REPO"/}:$n stops the broker without app_stop_listeners shortly before: $line"
+  done < <(grep -nE 'systemctl --user (stop|restart) [^|]*(emqx\.service|"\$\{units\[@\]\}")|podman stop |ql_uninstall_units "\$APP"' \
+    "$REPO"/scripts/*.sh | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#|ql_(info|warn|die) ')
+  ((found == 8)) || die_t "found $found places that stop the broker, want 8 (backup, restore, upgrade, uninstall x3, migrate-legacy x2): a new one needs app_stop_listeners, then update this count"
+}
+
 # scripts/upgrade.sh: the rollback stops the listeners after it put the saved units back and before it restarts them
-# (the saved units can predate the unit's own listener stop).
+# (the saved units can predate the unit's own listener stop); a restart that did not replace the broker gets the
+# listeners opened again and stops the script with its own message.
 # shellcheck disable=SC2016 # upgrade.sh's literal code is searched for
-t_upgrade_rollback_stops_the_listeners_before_its_restart() {
-  local restore stop restart
-  restore=$(grep -n 'app_snapshot_restore "\$snap/units"' "$REPO/scripts/upgrade.sh" | cut -d: -f1)
-  stop=$(grep -nx 'app_stop_listeners' "$REPO/scripts/upgrade.sh" | cut -d: -f1)
-  restart=$(grep -n 'systemctl --user restart "\${units\[@\]}"' "$REPO/scripts/upgrade.sh" | cut -d: -f1)
-  [[ -n $restore && -n $stop && -n $restart ]] || die_t "upgrade.sh: restore=${restore:-none} stop=${stop:-none} restart=${restart:-none}"
-  ((restore < stop && stop < restart)) || die_t "upgrade.sh order: restore line $restore, listener stop line $stop, restart line $restart"
+t_upgrade_rollback_stops_the_listeners_and_reopens_them_when_the_restart_fails() {
+  in_order scripts/upgrade.sh 'app_snapshot_restore "$snap/units"' 'broker=$(app_broker_id)' 'app_stop_listeners' \
+    'systemctl --user restart "${units[@]}" || true' 'if [[ -n $broker && $(app_broker_id) == "$broker" ]]; then' \
+    'if app_listeners_back "$broker"; then' 'the rollback could not restart the broker' 'if ql_wait_container_healthy woow-emqx 180'
   [[ $(grep -c 'app_stop_listeners' "$REPO/scripts/upgrade.sh") == 1 ]] || die_t "upgrade.sh calls app_stop_listeners more than once"
+}
+
+# scripts/backup.sh --cold: scripts/upgrade.sh --cold takes it before it installs the new units, so the stop runs
+# under the unit before this change: the listeners are stopped right before it, and a failed stop gives them back.
+# shellcheck disable=SC2016 # literal code
+t_the_cold_backup_stops_the_listeners_before_it_stops_the_broker() {
+  in_order scripts/backup.sh 'if ((cold)); then' 'broker=$(app_broker_id)' 'app_stop_listeners' \
+    'if ! systemctl --user stop emqx.service; then' 'app_listeners_back "$broker" || true' 'ql_cleanup restart start_again'
+  in_order scripts/upgrade.sh 'started=$(date +%s.%6N)' '"$REPO/scripts/backup.sh" "${backup_args[@]}"' '"$REPO/scripts/install.sh" --no-smoke'
+}
+
+# scripts/restore.sh (a cold volume): the same, before the pre-restore copy.
+# shellcheck disable=SC2016 # literal code
+t_the_cold_restore_stops_the_listeners_before_it_stops_the_broker() {
+  in_order scripts/restore.sh 'woow_emqx_data-*.tar)' 'broker=$(app_broker_id)' 'app_stop_listeners' \
+    'if ! systemctl --user stop emqx.service; then' 'app_listeners_back "$broker" || true' 'ql_backup_volume woow_emqx_data "$pre"'
+}
+
+# scripts/uninstall.sh: before the units are removed, and with --purge only after the confirmation.
+# shellcheck disable=SC2016 # literal code
+t_uninstall_stops_the_listeners_first_and_purge_only_after_the_confirmation() {
+  in_order scripts/uninstall.sh 'if ((!purge)); then' 'app_stop_listeners' 'ql_uninstall_units "$APP"' \
+    'app_confirm "$APP"' 'if [[ ${QL_DRY_RUN:-0} != 1 ]]; then'
+  local confirm stop2 sysstop
+  confirm=$(line_of scripts/uninstall.sh 'app_confirm "$APP"')
+  stop2=$(line_of scripts/uninstall.sh 'app_stop_listeners' 2)
+  sysstop=$(line_of scripts/uninstall.sh 'systemctl --user stop emqx-ngrok.service emqx-entrance.service emqx.service')
+  [[ -n $stop2 && -n $sysstop ]] || die_t "uninstall.sh: the --purge stop or its listener stop is missing"
+  ((confirm < stop2 && stop2 < sysstop)) || die_t "uninstall.sh --purge order: confirm line $confirm, listener stop line $stop2, stop line $sysstop"
+}
+
+# scripts/migrate-legacy.sh: the cutover stops the legacy broker's listeners before podman stop (no unit does it for
+# that container) and gives them back if the stop fails; its rollback stops the Quadlet broker's before the units go.
+# shellcheck disable=SC2016 # literal code
+t_migrate_legacy_stops_the_listeners_of_the_legacy_broker_first() {
+  in_order scripts/migrate-legacy.sh 'DOWN_FROM=$(now_s)' 'legacy_id=$(app_broker_id "$container")' \
+    'app_stop_listeners "$container"' 'if ! podman stop -t 60 "$container" >/dev/null; then' \
+    'app_listeners_back "$legacy_id" "$container" || true' '! running "$container" || ql_die "$container is still running"'
+  in_order scripts/migrate-legacy.sh 'rollback() {' 'app_confirm ROLLBACK' 'app_stop_listeners' 'ql_uninstall_units "$APP"'
 }
 
 run() {
@@ -163,7 +320,7 @@ run() {
     export HOME=$T/home STUB_CALLS=$T/calls
     : >"$STUB_CALLS"
     export PATH="$T/bin:$PATH"
-    unset STUB_RUNNING STUB_EXEC
+    unset STUB_RUNNING STUB_EXEC STUB_ID QL_DRY_RUN
     "$t"
   ) >"$log" 2>&1
   rc=$?

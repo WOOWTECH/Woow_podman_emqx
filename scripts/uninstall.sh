@@ -30,7 +30,10 @@ while (($#)); do
 done
 ql_require_rootless
 ql_lock "$APP"
+# The installed unit can be older than the listener stop in its stop path (an uninstall from a newer checkout): the
+# listeners are stopped first, so no client logs in while the broker stops (under --dry-run this is only reported).
 if ((!purge)); then
+  app_stop_listeners
   ql_uninstall_units "$APP"
   exit 0
 fi
@@ -38,6 +41,7 @@ fi
 app_confirm "$APP" "$yes" "--purge deletes the EMQX volumes, network, secrets and settings"
 if [[ ${QL_DRY_RUN:-0} != 1 ]]; then
   final=$(app_new_backup_dir final)
+  app_stop_listeners
   systemctl --user stop emqx-ngrok.service emqx-entrance.service emqx.service >/dev/null 2>&1 || true
   if podman volume exists woow_emqx_data; then ql_backup_volume woow_emqx_data "$final" >/dev/null; fi
   app_backup_secrets "$final"
