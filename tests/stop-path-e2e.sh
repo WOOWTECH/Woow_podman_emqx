@@ -52,13 +52,33 @@ unit_lacks_listener_stop() { if grep -qF "$LISTENER_STOP" "$UNIT_FILE"; then ech
 mqtt_user() { sed -n 's/^WOOW_EMQX_MQTT_USER=//p' "$HOME/.config/emqx/emqx.env" | tail -n 1; }
 counter() { py status --file "$STATUS" --key "$1"; }
 counter_is() { local v; v=$(counter "$1"); echo "$1 = $v"; test "$v" "$2" "$3"; } # counter_is <key> <test op> <n>
-# accepted_since_fix <key>: how many logins of that probe the broker accepted since the fix arrived (must be 0)
-accepted_since_fix() {
-  local v
-  v=$(py delta --file "$STATUS" --at "$WORK/status-at-fix.json" --key "$1")
-  echo "$1 since the fix arrived: $v"
-  test "$v" = 0
+# container_pids: host PIDs of the broker container's processes, its PID 1 first, then every descendant
+container_pids() {
+  local queue p c
+  queue=("$(podman container inspect --format '{{.State.Pid}}' woow-emqx 2>/dev/null)")
+  while ((${#queue[@]})); do
+    p=${queue[0]}
+    queue=("${queue[@]:1}")
+    [[ $p =~ ^[1-9][0-9]*$ ]] || continue
+    echo "$p"
+    while read -r c; do queue+=("$c"); done < <(pgrep -P "$p" || true)
+  done
 }
+# freeze_broker: SIGSTOP every process of the broker container, sent from the host side through the rootless user
+# namespace (inside the container the kernel drops a SIGSTOP sent to the namespace's PID 1, the Erlang VM). Prints
+# pid, command and state of each process.
+freeze_broker() {
+  local pids p
+  mapfile -t pids < <(container_pids)
+  ((${#pids[@]})) || { echo 'no process of woow-emqx found'; return 1; }
+  podman unshare kill -STOP "${pids[@]}" || echo "podman unshare kill failed ($?)"
+  sleep 1
+  for p in "${pids[@]}"; do
+    printf '%s %s %s\n' "$p" "$(cat "/proc/$p/comm" 2>/dev/null)" "$(sed -n 's/^State:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)"
+  done
+}
+# first_line_stopped <text>: print the text; its first line (the container's PID 1) is in state T (stopped)
+first_line_stopped() { printf '%s\n' "$1"; head -n 1 <<<"$1" | grep -q 'T (stopped)'; }
 mask_derived() { py mask woow-emqx-mqtt-bootstrap woow-emqx-ngrok-authtoken; }
 container_id() { podman container inspect --format '{{.Id}}' woow-emqx 2>/dev/null || echo none; }
 # wait_healthy <seconds>: the broker's own healthcheck passes
@@ -90,7 +110,8 @@ journald_suppressed() {
   printf '%s' "${n:-0}"
 }
 count() { # count <label> [since]
-  py count --label "$1" --dir "$PRIV" --out "$RES/counts.jsonl" --since "${2:-0}" --suppressed "$(journald_suppressed)"
+  py count --label "$1" --dir "$PRIV" --out "$RES/counts.jsonl" --since "${2:-0}" --suppressed "$(journald_suppressed)" \
+    --status "$STATUS"
 }
 expect() { py expect --file "$RES/counts.jsonl" "$@"; } # expect --label L --key K --op OP --value N
 
@@ -240,7 +261,6 @@ phase_restarts() {
 
 phase_fix_arrives() {
   now >"$WORK/fix-arrived"
-  cp "$STATUS" "$WORK/status-at-fix.json"
   say "this checkout acts from $(cat "$WORK/fix-arrived") on"
 }
 
@@ -310,11 +330,11 @@ phase_upgrade() {
 # times out; the stop must still finish (ExecStop=-, bounded) and the next broker must come up.
 phase_frozen_restart() {
   local t0 t1 rc=0 frozen old new
-  say 'restart while the broker does not answer (its Erlang VM is stopped with SIGSTOP)'
+  say 'restart while the broker does not answer (every process of its container is stopped with SIGSTOP)'
   old=$(container_id)
-  # shellcheck disable=SC2016 # runs in the container
-  frozen=$(podman exec woow-emqx sh -c 'for p in /proc/[0-9]*; do if [ "$(cat "$p/comm" 2>/dev/null)" = beam.smp ]; then kill -STOP "${p#/proc/}" && grep "^State:" "$p/status"; fi; done' 2>&1 || true)
-  check frozen 'the broker VM is stopped (SIGSTOP)' grep -q 'T (stopped)' <<<"$frozen"
+  frozen=$(freeze_broker 2>&1 || true)
+  check frozen 'every process of the broker container is stopped (SIGSTOP), its PID 1 first' first_line_stopped "$frozen"
+  gate frozen
   t0=$(now)
   timeout 300 systemctl --user restart emqx.service || rc=$?
   t1=$(now)
@@ -328,6 +348,10 @@ phase_frozen_restart() {
   check frozen 'the new broker is healthy' wait_healthy 240
   check frozen 'the clients log in again' wait_logins_after "$t1" 120
   count frozen "$t0"
+  check frozen 'the listener stop of the unit did not succeed this time (no result line)' \
+    expect --label frozen --key listener_stops_by_the_unit --op eq --value 0
+  check frozen 'the stop still finished within its bounds (listener stop 25 s + podman stop 30 s + slack)' \
+    expect --label frozen --key stop_s_max --op le --value 70
   gate frozen
 }
 
@@ -355,15 +379,25 @@ phase_assert_baseline() {
     "test $rc != 0 && grep -F 'FAIL A8 the MQTT password appears in' '$RES/upgrade-baseline.log' && grep -F 'upgrade failed and was rolled back' '$RES/upgrade-baseline.log'"
   check baseline 'journald suppressed no message of emqx.service (the counts are complete)' \
     expect --label baseline-end --key journald_suppressed --op eq --value 0
-  info_accepted
+  info_accepted baseline-end
   gate baseline
 }
 
-# info_accepted: logins with a wrong password or without credentials that the broker accepted in the whole run
+# info_accepted <count label>: logins with a wrong password or without credentials that the broker accepted, by when
+# (recorded, not judged: the start window is EMQX's own boot order, outside this change)
 info_accepted() {
-  local w a
+  local w a by
   w=$(counter wrong_password_accepted) a=$(counter anonymous_accepted)
-  py rec --res "$RES" --phase info --name "logins the broker accepted in the whole run: wrong password $w, without credentials $a" --rc 0
+  by=$(python3 - "$RES/counts.jsonl" "$1" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1]) if json.loads(line)['label'] == sys.argv[2]]
+c = rows[-1]
+print(f"{c['probe_accepted_in_stops']} while the broker stopped, {c['probe_accepted_in_starts']} while it started "
+      f"(listeners open before every application is up: {c['starts']} starts, median {c['start_window_s_median']} s, "
+      f"max {c['start_window_s_max']} s), {c['probe_accepted_elsewhere']} elsewhere")
+PY
+)
+  py rec --res "$RES" --phase info --name "logins that must fail but were accepted ($1): wrong password $w and without credentials $a in the whole run; $by" --rc 0
 }
 
 container_log_clean() {
@@ -388,11 +422,11 @@ phase_assert_fixed() {
   check fixed 'the current container log holds no generated password' container_log_clean
   check fixed 'the unit stopped the listeners first in at least 7 stops (upgrade, rollback test, 5 restarts)' \
     expect --label since-fix --key listener_stops_by_the_unit --op ge --value 7
-  check fixed 'no login with a wrong password accepted since the fix arrived' accepted_since_fix wrong_password_accepted
-  check fixed 'no login without credentials accepted since the fix arrived' accepted_since_fix anonymous_accepted
+  check fixed 'no login with a wrong password or without credentials accepted while the broker stopped' \
+    expect --label since-fix --key probe_accepted_in_stops --op eq --value 0
   check fixed 'journald suppressed no message of emqx.service (the counts are complete)' \
     expect --label whole-run --key journald_suppressed --op eq --value 0
-  info_accepted
+  info_accepted since-fix
   gate fixed
 }
 

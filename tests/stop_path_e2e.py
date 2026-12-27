@@ -11,12 +11,11 @@ throwaway GitHub-hosted runner (.github/workflows/stop-path-e2e.yml). Standard l
                                 broker drops them (all as the package's MQTT user), and two probes, one with a wrong
                                 password and one without credentials; their counters go to a status file
   status --file F --key K       print one counter of the status file
-  delta --file F --at F0 --key K  how much a counter grew since the copy F0 of the status file
   gap --file F --from T --to T  the longest pause between two logins of the package clients that overlaps that time
   count --label L --dir D ...   count, in-process, the emqx.service journal entries since --since (all without it) and
                                 the lines of the current container log that hold a generated value, the crash lines of
-                                the authentication hook, the listener stops of the unit and the stop durations; record
-                                and print counts only
+                                the authentication hook, the listener stops of the unit, the stop durations, and the
+                                accepted probe logins by window (stopping, starting, elsewhere); counts only
   expect --file F --label L --key K --op OP --value N   compare a recorded count (eq, le, ge, gt)
   rec / gate                    record a check / fail when a phase has a failed check
   scrub --dir D --private P     replace every generated value (each line of a multi-line one) in the files of D
@@ -47,6 +46,8 @@ DERIVED_SECRETS = ('woow-emqx-mqtt-bootstrap', 'woow-emqx-ngrok-authtoken')
 MSG_STOPPING = 'de5b426a63be47a7b6ac3eaac82e2f6f'
 MSG_STOPPED = '9d1aaa27d60140bd96365438aad20286'
 UNIT_DESCRIPTION = 'Woow EMQX MQTT broker'
+PROBES = ('wrong-password', 'anonymous')
+ACCEPTED_AT_CAP = 5000
 
 
 def write_private(path, value):
@@ -172,7 +173,7 @@ class Fleet:
     @staticmethod
     def _client(kind, i, user, password):
         return {'kind': kind, 'id': f'e2e-{kind}-{i}', 'packet': connect_packet(f'e2e-{kind}-{i}', user, password),
-                'attempts': 0, 'ok': 0, 'refused': {}, 'errors': 0, 'drops': 0, 'last_ok': None}
+                'attempts': 0, 'ok': 0, 'refused': {}, 'errors': 0, 'drops': 0, 'last_ok': None, 'accepted_at': []}
 
     def stopped(self):
         return self.stop.exists()
@@ -182,6 +183,8 @@ class Fleet:
         with self.lock:
             c['ok'] += 1
             c['last_ok'] = now
+            if c['kind'] in PROBES and len(c['accepted_at']) < ACCEPTED_AT_CAP:
+                c['accepted_at'].append(round(now, 3))  # when a login that must fail was accepted
             if c['kind'] in ('churn', 'hold'):
                 if self.last_ok is not None and now - self.last_ok > self.gap:
                     self.gaps.append([round(self.last_ok, 3), round(now, 3)])
@@ -284,10 +287,6 @@ def cmd_status(a):
     print(load_status(a.file)['totals'][a.key])
 
 
-def cmd_delta(a):
-    print(load_status(a.file)['totals'][a.key] - load_status(a.at)['totals'][a.key])
-
-
 def cmd_gap(a):
     best = 0.0
     for start, end in load_status(a.file).get('gaps', []):
@@ -349,7 +348,42 @@ def stop_timings(entries):
     return out
 
 
-def count(entries, log_lines, values, since_us=0):
+def windows(entries):
+    """Stop windows (systemd's Stopping .. Stopped of emqx.service) and start windows (the first 'Listener ... started.'
+    of a broker run .. its 'is running now!', printed once every application is up) as [start_us, end_us] lists."""
+    stops, starts, stop_at, start_at = [], [], None, None
+    for e in entries:
+        msg = e['msg']
+        if e['id'] == MSG_STOPPING or (msg.startswith('Stopping ') and UNIT_DESCRIPTION in msg):
+            stop_at = e['t']
+        elif stop_at is not None and (e['id'] == MSG_STOPPED or (msg.startswith('Stopped ') and UNIT_DESCRIPTION in msg)):
+            stops.append([stop_at, e['t']])
+            stop_at = None
+        elif start_at is None and msg.startswith('Listener ') and msg.rstrip().endswith(' started.'):
+            start_at = e['t']
+        elif start_at is not None and 'is running now!' in msg:
+            starts.append([start_at, e['t']])
+            start_at = None
+    return stops, starts
+
+
+def classify(times_s, stops, starts, since_us=0):
+    """Split moments (seconds) into those inside a stop window, inside a start window and elsewhere."""
+    out = {'in_stops': 0, 'in_starts': 0, 'elsewhere': 0}
+    for t in times_s:
+        us = int(t * 1e6)
+        if us < since_us:
+            continue
+        if any(a <= us <= b for a, b in stops):
+            out['in_stops'] += 1
+        elif any(a <= us <= b for a, b in starts):
+            out['in_starts'] += 1
+        else:
+            out['elsewhere'] += 1
+    return out
+
+
+def count(entries, log_lines, values, since_us=0, accepted_at=()):
     window = [e for e in entries if e['t'] >= since_us]
     res = {'journal_entries': len(window)}
     for label, value in values.items():
@@ -366,14 +400,29 @@ def count(entries, log_lines, values, since_us=0):
     res['listener_stop_s_max'] = max(ls) if ls else None
     res['stop_s_median'] = round(statistics.median(st), 2) if st else None
     res['stop_s_max'] = max(st) if st else None
+    stops, starts = windows(window)
+    sw = [round((b - a) / 1e6, 2) for a, b in starts]
+    res['starts'] = len(starts)
+    res['start_window_s_median'] = round(statistics.median(sw), 2) if sw else None
+    res['start_window_s_max'] = max(sw) if sw else None
+    for key, n in classify(accepted_at, stops, starts, since_us).items():
+        res[f'probe_accepted_{key}'] = n
     return res
+
+
+def accepted_times(status_file):
+    """When the broker accepted a login of the wrong-password probe or the anonymous probe (seconds)."""
+    if not status_file or not Path(status_file).exists():
+        return []
+    return [t for c in load_status(status_file)['clients'] if c['kind'] in PROBES for t in c.get('accepted_at', [])]
 
 
 def cmd_count(a):
     values = private_values(a.dir)
     logs = subprocess.run(['podman', 'logs', 'woow-emqx'], capture_output=True, text=True)
     res = {'label': a.label, 't': round(time.time(), 3), 'since': a.since}
-    res.update(count(journal_entries(), (logs.stdout + logs.stderr).splitlines(), values, int(a.since * 1e6)))
+    res.update(count(journal_entries(), (logs.stdout + logs.stderr).splitlines(), values, int(a.since * 1e6),
+                     accepted_times(a.status)))
     res['journald_suppressed'] = a.suppressed
     with open(a.out, 'a') as f:
         f.write(json.dumps(res) + '\n')
@@ -383,8 +432,11 @@ def cmd_count(a):
           f'a generated value: {found}; current container log: {in_log}; crash lines of the authentication hook '
           f'{res["authn_crash_lines"]}; listener stops by the unit {res["listener_stops_by_the_unit"]}; stops '
           f'{res["stops"]} (listener stop median {res["listener_stop_s_median"]} s, max {res["listener_stop_s_max"]} s; '
-          f'whole stop median {res["stop_s_median"]} s, max {res["stop_s_max"]} s); journald suppressed '
-          f'{a.suppressed} message(s)')
+          f'whole stop median {res["stop_s_median"]} s, max {res["stop_s_max"]} s); starts {res["starts"]} (listeners '
+          f'open before every application is up: median {res["start_window_s_median"]} s, max '
+          f'{res["start_window_s_max"]} s); logins that must fail but were accepted: {res["probe_accepted_in_stops"]} '
+          f'while the broker stopped, {res["probe_accepted_in_starts"]} while it started, '
+          f'{res["probe_accepted_elsewhere"]} elsewhere; journald suppressed {a.suppressed} message(s)')
 
 
 def cmd_expect(a):
@@ -475,14 +527,18 @@ def cmd_summary(a):
     md = [f'## Stop path under load: {a.job}', '', f'{summary["passed"]} of {summary["checks"]} checks passed, '
           f'{summary["failed"]} failed.', '',
           '| count | since | MQTT password | wrong password (probe) | dashboard password | node cookie | hook crash lines '
-          '| listener stops by the unit | stops | listener stop median s | stop median s | journald suppressed |',
-          '|---|---|---|---|---|---|---|---|---|---|---|---|']
+          '| listener stops by the unit | stops | listener stop median s | stop median s | probe logins accepted: '
+          'stopping / starting / elsewhere | journald suppressed |',
+          '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for c in counts:
         md.append(f'| {c["label"]} | {c["since"] or "start"} | {c.get("journal_mqtt-password")} | '
                   f'{c.get("journal_wrong-password")} | {c.get("journal_dashboard-password")} | '
                   f'{c.get("journal_node-cookie")} | {c["authn_crash_lines"]} | {c["listener_stops_by_the_unit"]} | '
-                  f'{c["stops"]} | {c["listener_stop_s_median"]} | {c["stop_s_median"]} | {c["journald_suppressed"]} |')
-    md += ['', 'Journal entries of emqx.service that hold the generated value, counted in-process.']
+                  f'{c["stops"]} | {c["listener_stop_s_median"]} | {c["stop_s_median"]} | '
+                  f'{c.get("probe_accepted_in_stops")} / {c.get("probe_accepted_in_starts")} / '
+                  f'{c.get("probe_accepted_elsewhere")} | {c["journald_suppressed"]} |')
+    md += ['', 'Journal entries of emqx.service that hold the generated value, counted in-process. Probe logins '
+           'accepted: logins with a wrong password or without credentials that the broker accepted, by when.']
     if restarts:
         md += ['', '| restart | systemctl s | healthy after s | clients back after s | longest login gap s |',
                '|---|---|---|---|---|']
@@ -519,11 +575,6 @@ def main(argv=None):
     p.add_argument('--file', required=True)
     p.add_argument('--key', required=True)
     p.set_defaults(f=cmd_status)
-    p = sub.add_parser('delta')
-    p.add_argument('--file', required=True)
-    p.add_argument('--at', required=True)
-    p.add_argument('--key', required=True)
-    p.set_defaults(f=cmd_delta)
     p = sub.add_parser('gap')
     p.add_argument('--file', required=True)
     p.add_argument('--from', dest='frm', type=float, required=True)
@@ -535,6 +586,7 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--since', type=float, default=0.0)
     p.add_argument('--suppressed', type=int, default=0)
+    p.add_argument('--status', default='', help='the clients\' status file (accepted probe logins)')
     p.set_defaults(f=cmd_count)
     p = sub.add_parser('expect')
     p.add_argument('--file', required=True)

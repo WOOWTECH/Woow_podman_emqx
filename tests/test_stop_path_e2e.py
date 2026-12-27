@@ -24,10 +24,12 @@ import stop_path_e2e as e2e  # noqa: E402
 
 class StandInBroker:
     """Answers CONNECT with CONNACK 0 for the right user and password, 4 for a wrong password, 5 without
-    credentials; answers PINGREQ; can drop every connection and stop listening for a while (a restart)."""
+    credentials (0 for everyone while open_door is set, like a broker whose authentication is not up yet); answers
+    PINGREQ; can drop every connection and stop listening for a while (a restart)."""
 
     def __init__(self, user, password):
         self.user, self.password = user, password
+        self.open_door = False
         self.conns, self.lock, self.up = [], threading.Lock(), threading.Event()
         self.port = None
         self.closing = False
@@ -85,6 +87,7 @@ class StandInBroker:
                 if kind == 0x10:
                     user, password = self.parse_connect(body)
                     rc = 0 if (user, password) == (self.user, self.password) else 5 if user is None else 4
+                    rc = 0 if self.open_door else rc
                     conn.sendall(bytes([0x20, 0x02, 0x00, rc]))
                 elif kind == 0xC0:
                     conn.sendall(bytes([0xD0, 0x00]))
@@ -165,7 +168,13 @@ class FleetTest(unittest.TestCase):
             time.sleep(1.5)
             before = time.time()
             broker.restart(1.2)
-            time.sleep(1.5)
+            time.sleep(1.0)
+            door = time.time()
+            broker.open_door = True
+            time.sleep(0.5)
+            broker.open_door = False
+            door_closed = time.time()
+            time.sleep(1.0)
             stop.touch()
             runner.join(timeout=15)
             self.assertFalse(runner.is_alive())
@@ -175,10 +184,16 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(t['package_refused'], 0)
             self.assertGreater(t['package_drops'], 0)  # the hold clients saw the restart
             self.assertGreater(t['package_errors'], 0)  # refused connections while the broker was down
-            self.assertEqual(t['wrong_password_accepted'], 0)
+            self.assertGreater(t['wrong_password_accepted'], 0)  # while the door was open
             self.assertGreater(t['wrong_password_refused'], 0)
-            self.assertEqual(t['anonymous_accepted'], 0)
+            self.assertGreater(t['anonymous_accepted'], 0)
             self.assertGreater(t['anonymous_refused'], 0)
+            accepted = e2e.accepted_times(status)
+            self.assertEqual(len(accepted), t['wrong_password_accepted'] + t['anonymous_accepted'])
+            self.assertTrue(all(door <= x <= door_closed + 0.1 for x in accepted), (door, door_closed, accepted))
+            for c in data['clients']:
+                if c['kind'] in ('churn', 'hold'):
+                    self.assertEqual(c['accepted_at'], [])
             self.assertGreater(t['package_last_ok'], before)
             self.assertTrue(any(end - start >= 1.0 for start, end in data['gaps']), data['gaps'])
             for c in data['clients']:
@@ -232,6 +247,28 @@ class CountTest(unittest.TestCase):
         self.assertEqual(later['authn_crash_lines'], 0)
         self.assertEqual(later['container_log_mqtt-password'], 1)
         self.assertEqual(later['stops'], 1)
+
+    def test_windows_and_accepted_logins(self):
+        lines = [
+            entry(100, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
+            entry(104, 'Stopped emqx.service - Woow EMQX MQTT broker.', e2e.MSG_STOPPED),
+            entry(108, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(108.1, 'Listener ssl:default on 0.0.0.0:8883 started.'),
+            entry(109.5, 'EMQX 5.8.9 is running now!'),
+            entry(150, 'Listener tcp:default on 0.0.0.0:1883 stopped.'),
+        ]
+        entries = e2e.parse_journal('\n'.join(lines))
+        stops, starts = e2e.windows(entries)
+        self.assertEqual(stops, [[100000000, 104000000]])
+        self.assertEqual(starts, [[108000000, 109500000]])
+        times = [99.0, 101.5, 103.9, 108.0, 109.0, 120.0]
+        self.assertEqual(e2e.classify(times, stops, starts), {'in_stops': 2, 'in_starts': 2, 'elsewhere': 2})
+        self.assertEqual(e2e.classify(times, stops, starts, since_us=int(105 * 1e6)),
+                         {'in_stops': 0, 'in_starts': 2, 'elsewhere': 1})
+        res = e2e.count(entries, [], {}, accepted_at=times)
+        self.assertEqual((res['starts'], res['start_window_s_max']), (1, 1.5))
+        self.assertEqual((res['probe_accepted_in_stops'], res['probe_accepted_in_starts'],
+                          res['probe_accepted_elsewhere']), (2, 2, 2))
 
     def test_listener_stop_line(self):
         self.assertTrue(e2e.is_listener_stop_result("[{'tcp:default',ok}]"))

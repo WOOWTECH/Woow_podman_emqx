@@ -51,6 +51,7 @@ jobs:
         timeout-minutes: 20
         run: tests/stop-path-e2e.sh baseline-upgrade
       - name: Verdict (the defect reproduces before the fix)
+        if: ${{ !cancelled() }}
         run: tests/stop-path-e2e.sh assert-baseline
       - name: Summary and scrub
         if: always()
@@ -121,6 +122,7 @@ jobs:
         timeout-minutes: 15
         run: tests/stop-path-e2e.sh frozen-restart
       - name: Verdict (no password in the journal since this branch acted)
+        if: ${{ !cancelled() }}
         run: tests/stop-path-e2e.sh assert-fixed
       - name: Summary and scrub
         if: always()
