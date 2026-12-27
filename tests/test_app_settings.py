@@ -759,6 +759,56 @@ class Emqx(PackageCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('already used by WOOW_EMQX_PORT_MQTT', result.stderr)
 
+    # The reserved address follows the PaaS service settings (host_port, cloud_app_template.parse_host_port): a host of
+    # at least two DNS labels of at most 253 characters, then a port 1-65535; no scheme, path or blanks.
+    REMOTE_ADDR_OK = ('1.tcp.ngrok.io:12345', '5.TCP.JP.NGROK.IO:1', 'a.b:65535', '1.2.3.4:80', 'a.b:00080',
+                      'x-1.tcp.ngrok.io:443', ('a' * 63 + '.') * 3 + 'a' * 61 + ':1')
+    REMOTE_ADDR_BAD = ('localhost:1883', 'a.b:0', 'a.b:65536', 'a.b:123456', 'a..b:1', '.a.b:1', 'a.b.:1', '-a.b:1',
+                       'a.-b:1', 'a-.b:1', 'a_b.c:1', 'tcp://1.tcp.ngrok.io:12345', '1.tcp.ngrok.io:12345/',
+                       '1.tcp.ngrok.io', '1.tcp.ngrok.io:', ':12345', 'a.b:1:2', 'a' * 64 + '.b:1',
+                       ('a' * 63 + '.') * 3 + 'a' * 62 + ':1', 'a.b :1', 'ａ.b:1')
+
+    def test_the_reserved_address_follows_the_paas_rule(self):
+        field = next(f for f in validated()['fields'] if f['key'] == 'ngrok_remote_addr')
+        self.assertEqual(field['default'], '')
+        for value in self.REMOTE_ADDR_OK + ('', '  ', ' 1.tcp.ngrok.io:12345 '):
+            with self.subTest(value=value):
+                self.assertEqual(engine.normalize(field, value, reserved=frozenset(), outside=frozenset()),
+                                 value.strip())
+        for value in self.REMOTE_ADDR_BAD:
+            with self.subTest(value=value):
+                with self.assertRaises(engine.Refusal):
+                    engine.normalize(field, value, reserved=frozenset(), outside=frozenset())
+        data = self.p.apply({'set': {'ngrok_remote_addr': 'a.b:0'}})
+        self.assertEqual((data['ok'], data['code'], data['field']), (False, 'pattern', 'ngrok_remote_addr'), data)
+
+    def test_the_installer_ignores_a_stored_address_the_page_now_refuses(self):
+        # An address stored before the page checked the PaaS rule never fails the install or upgrade: one the old
+        # installer accepted ([A-Za-z0-9.-]+:[0-9]{1,5}) renders no reserved address, with a warning; anything else is
+        # still refused.
+        shell = Shell(self.temp.name)
+        env_file = Path(self.temp.name) / 'legacy.env'
+        render = ('ql_env_load "$LEGACY_ENV"\nRENDER_ARGS=()\nrender_args "$LEGACY_ENV"\n'
+                  'printf "%s\\n" "${RENDER_ARGS[@]}"')
+        example = ENV_EXAMPLE.read_text(encoding='utf-8')
+        for value, rendered in [(v, v) for v in self.REMOTE_ADDR_OK] + \
+                [(v, '') for v in ('localhost:1883', 'a.b:0', 'a.b:65536', 'a..b:1', '-a.b:1', 'a.-b:1',
+                                   'a' * 64 + '.b:1', '1.tcp.ngrok.io:00000')]:
+            with self.subTest(value=value):
+                env_file.write_text(re.sub(r'(?m)^WOOW_EMQX_NGROK_REMOTE_ADDR=.*$',
+                                           f'WOOW_EMQX_NGROK_REMOTE_ADDR={value}', example), encoding='utf-8')
+                result = shell.run(render, env={'LEGACY_ENV': str(env_file)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'EMQX_NGROK_REMOTE_ADDR={rendered}', result.stdout.splitlines())
+                self.assertEqual('ignored: ngrok assigns a random address' in result.stderr, rendered == '')
+        for value in ('a.b:123456', 'tcp://a.b:1', 'a_b.c:1'):
+            with self.subTest(value=value):
+                env_file.write_text(re.sub(r'(?m)^WOOW_EMQX_NGROK_REMOTE_ADDR=.*$',
+                                           f'WOOW_EMQX_NGROK_REMOTE_ADDR={value}', example), encoding='utf-8')
+                result = shell.run(render, env={'LEGACY_ENV': str(env_file)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('WOOW_EMQX_NGROK_REMOTE_ADDR: invalid value', result.stderr)
+
     def test_the_ngrok_unit_gets_the_authtoken_only_when_one_is_set(self):
         shell = Shell(self.temp.name)
         render = ('ql_env_load "$REPO/config/emqx.env.example"\nRENDER_ARGS=()\nrender_args x\n'
