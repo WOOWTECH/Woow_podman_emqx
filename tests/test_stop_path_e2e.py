@@ -272,6 +272,27 @@ class CountTest(unittest.TestCase):
         self.assertEqual((res['probe_accepted_in_stops'], res['probe_accepted_in_starts'],
                           res['probe_accepted_elsewhere']), (2, 2, 2))
 
+    def test_a_listener_started_while_the_broker_is_up_opens_no_start_window(self):
+        lines = [
+            entry(100, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(101, 'EMQX 5.8.9 is running now!'),
+            # app_stop_listeners, then app_listeners_back: the listeners stop and start while the broker is up
+            entry(150, 'Listener tcp:default on 0.0.0.0:1883 stopped.'),
+            entry(160, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(200, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
+            entry(204, 'Stopped emqx.service - Woow EMQX MQTT broker.', e2e.MSG_STOPPED),
+            entry(205, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            entry(208, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(208.4, 'EMQX 5.8.9 is running now!'),
+            # the same after a unit start that systemd logs without a catalog ID
+            entry(300, 'Starting emqx.service - Woow EMQX MQTT broker...'),
+            entry(301, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(301.25, 'EMQX 5.8.9 is running now!'),
+        ]
+        stops, starts = e2e.windows(e2e.parse_journal('\n'.join(lines)))
+        self.assertEqual(stops, [[200000000, 204000000]])
+        self.assertEqual(starts, [[100000000, 101000000], [208000000, 208400000], [301000000, 301250000]])
+
     def test_listener_stop_line(self):
         self.assertTrue(e2e.is_listener_stop_result("[{'tcp:default',ok}]"))
         self.assertTrue(e2e.is_listener_stop_result("[{'tcp:default',ok},"))

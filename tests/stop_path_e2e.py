@@ -42,7 +42,8 @@ PRIVATE_FILES = {'mqtt-password': 'woow-emqx-mqtt-password', 'dashboard-password
                  'node-cookie': 'woow-emqx-node-cookie', 'wrong-password': None}
 # podman secrets install.sh derives or creates itself (masked after an install, line by line)
 DERIVED_SECRETS = ('woow-emqx-mqtt-bootstrap', 'woow-emqx-ngrok-authtoken')
-# systemd catalog message IDs: unit stopping / stopped
+# systemd catalog message IDs: unit starting / stopping / stopped
+MSG_STARTING = '7d4958e842da4a758f6c1cdc7b36dcc5'
 MSG_STOPPING = 'de5b426a63be47a7b6ac3eaac82e2f6f'
 MSG_STOPPED = '9d1aaa27d60140bd96365438aad20286'
 UNIT_DESCRIPTION = 'Woow EMQX MQTT broker'
@@ -350,20 +351,25 @@ def stop_timings(entries):
 
 def windows(entries):
     """Stop windows (systemd's Stopping .. Stopped of emqx.service) and start windows (the first 'Listener ... started.'
-    of a broker run .. its 'is running now!', printed once every application is up) as [start_us, end_us] lists."""
-    stops, starts, stop_at, start_at = [], [], None, None
+    of a broker run .. its 'is running now!', printed once every application is up) as [start_us, end_us] lists. A
+    listener started again while the broker is up (after its 'is running now!' and before the unit stops or starts
+    again, as when scripts/common.sh app_listeners_back reopens them) is no boot and opens no start window."""
+    stops, starts, stop_at, start_at, up = [], [], None, None, False
     for e in entries:
         msg = e['msg']
         if e['id'] == MSG_STOPPING or (msg.startswith('Stopping ') and UNIT_DESCRIPTION in msg):
-            stop_at = e['t']
+            stop_at, up = e['t'], False
         elif stop_at is not None and (e['id'] == MSG_STOPPED or (msg.startswith('Stopped ') and UNIT_DESCRIPTION in msg)):
             stops.append([stop_at, e['t']])
             stop_at = None
-        elif start_at is None and msg.startswith('Listener ') and msg.rstrip().endswith(' started.'):
+        elif e['id'] == MSG_STARTING or (msg.startswith('Starting ') and UNIT_DESCRIPTION in msg):
+            up = False
+        elif start_at is None and not up and msg.startswith('Listener ') and msg.rstrip().endswith(' started.'):
             start_at = e['t']
-        elif start_at is not None and 'is running now!' in msg:
-            starts.append([start_at, e['t']])
-            start_at = None
+        elif 'is running now!' in msg:
+            if start_at is not None:
+                starts.append([start_at, e['t']])
+            start_at, up = None, True
     return stops, starts
 
 
