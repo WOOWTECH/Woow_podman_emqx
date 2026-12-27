@@ -127,7 +127,7 @@ Quadlet + systemd is now the only deployment in this repo.
   `tests/smoke.sh` (installed-host checks), `tests/lint-repo.sh`, and two GitHub workflows.
 - **Removed:** `docker-compose.yml`, `docker-compose.ngrok.yml`, `.env.example`, `podman-quadlet/`
   (its units could not start: `EnvironmentFile=-…` and a hard-coded `public` password), the Portainer
-  instructions, and the `.191`-specific "Option A/B". Docker users stay on the `compose-final` tag.
+  instructions, and the host-specific "Option A/B". Docker users stay on the `compose-final` tag.
 
 Container, volume and network names are unchanged (`woow-emqx`, `woow_emqx_data`, `woow_emqx_log`,
 `woow_emqx_network`), so an existing compose host adopts its data in place. See the README section
@@ -144,7 +144,7 @@ Parity release with `Woow_ha_emqx` v5.9.0 (HA add-on).
   - Delivered as an overlay file `docker-compose.ngrok.yml` (opt-in via `-f docker-compose.yml -f docker-compose.ngrok.yml`). Compose profiles were rejected because `podman-compose 1.0.6` starts profile services unconditionally, causing crash-loops when `NGROK_AUTHTOKEN` is empty.
   - New env var: `NGROK_AUTHTOKEN`. Reserved TCP address is set by editing the overlay file's `command:` line (not via env — podman-compose 1.0.6 does not honor `${VAR:+...}` conditional expansion).
   - 8083 (MQTT-over-WebSocket) remains out of scope — use Cloudflare Tunnel.
-- **Deploy target `.191` (`podman-mcp.woowtech.io`, rootless podman)** — added README section and Quadlet units under `podman-quadlet/` for systemd `--user` auto-start with `loginctl enable-linger`.
+- **Deploy target: a rootless Podman host** — added README section and Quadlet units under `podman-quadlet/` for systemd `--user` auto-start with `loginctl enable-linger`.
 - `container_name`, volume names and network name now respect `COMPOSE_PROJECT_NAME` (default `woow`) — avoids collisions when running multiple stacks on the same host.
 - Removed the deprecated `version: '3.8'` top-level key from `docker-compose.yml`.
 - Fixed EMQX version reference in `README.md` (was `6.0.0`, now `5.8.9`).

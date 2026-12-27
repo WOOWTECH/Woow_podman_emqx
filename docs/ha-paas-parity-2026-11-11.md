@@ -5,7 +5,7 @@
 | Source | Revision inspected | What it runs |
 |---|---|---|
 | [WOOWTECH/Woow_ha_emqx](https://github.com/WOOWTECH/Woow_ha_emqx/tree/ac986561eec0d0033a542caaf63707c9e7fd23e4/emqx) | `ac986561eec0d0033a542caaf63707c9e7fd23e4` | Add-on 5.9.1, EMQX 5.8.9 |
-| [PaaS Gitea chart](https://git-prod.woowtech.io/woow-paas/woow-paas-charts/src/commit/573e6c471c8f4d2e84bdc80ba959c98f4aed5f08/charts/emqx) | main `573e6c471c8f4d2e84bdc80ba959c98f4aed5f08` | Chart 0.1.11, EMQX 5.8.9 |
+| PaaS chart `charts/emqx` (internal Gitea, not public) | main `573e6c471c8f4d2e84bdc80ba959c98f4aed5f08` | Chart 0.1.11, EMQX 5.8.9 |
 | [WOOWTECH/Woow_k3s_emqx](https://github.com/WOOWTECH/Woow_k3s_emqx) | older chart 2.1.0 | Historical reference; not the current tenant chart |
 
 The Gitea source was retrieved from the Gitea API through a Kubernetes service port-forward on
