@@ -523,7 +523,7 @@ phase_uninstall_foreign() {
   image=$(sed -n 's/^Image=//p' "$REPO/quadlet/emqx.container")
   say "a broker container named woow-emqx outside any unit ($image), then uninstall.sh of this checkout"
   check uninstall-foreign 'no unit of this package is installed' test ! -e "$UNIT_FILE"
-  id=$(podman run -d --name woow-emqx "$image" 2>&1) || true
+  id=$(podman run -d --name woow-emqx "$image" 2>"$RES/uninstall-foreign-run.log") || true
   check uninstall-foreign 'the broker container runs' container_runs "$id"
   check uninstall-foreign 'no unit runs it (no PODMAN_SYSTEMD_UNIT label)' no_unit_label
   check uninstall-foreign 'its MQTT listeners open' wait_listeners_open 180

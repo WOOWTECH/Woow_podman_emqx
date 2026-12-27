@@ -269,6 +269,11 @@ scripts/uninstall.sh --purge         # 另外刪除 volume、網路、secrets �
 
 `--purge` 是唯一會刪除資料的指令，而且會先對資料 volume 與 env 檔做最後一次備份。映像與備份一律不刪除。
 
+`uninstall.sh` 只有在它的單元停止會停掉本套件的 broker 時（單元由本套件安裝、`emqx.service` 正在執行，而且跑的是
+`woow-emqx` 容器），才會先停掉 MQTT 監聽器。其他同樣叫 `woow-emqx` 的容器，例如沒有安裝這些單元的主機上的
+compose 時期 broker，監聽器不受影響。若單元停止後本套件的 broker 仍在執行，它的監聽器會重新打開，而 `--purge`
+會在刪除任何東西之前就停止。
+
 ## 從既有 compose 部署遷移
 
 `scripts/migrate-legacy.sh` 會完整執行整個流程，並提供回復。Quadlet 單元已沿用 compose 時期的名稱（容器
