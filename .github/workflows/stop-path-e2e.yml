@@ -1,13 +1,20 @@
 name: Stop path under load (e2e)
 # emqx.service's stop path while MQTT clients keep connecting, really run on throwaway GitHub-hosted Ubuntu 24.04
 # runners: rootless Podman 4.9.3 + Quadlet under systemd --user with linger (tests/stop-path-e2e.sh).
-#   baseline  main 25a2352, before the fix: 5 restarts and upgrade.sh under the load; the defect must reproduce.
+#   baseline  main 25a2352, before the fix: 5 restarts and upgrade.sh under the load; the defect must reproduce. It
+#             tests main, not this branch, and passed in runs 52152073463 and 52153081684: it runs on workflow_dispatch
+#             only.
 #   fixed     the state before (main 25a2352, or 937ab4b), 2 restarts under its own unit (password lines of earlier
-#             runs in the journal), upgrade.sh of this branch with a full smoke test that fails on purpose (the
-#             rollback), the real upgrade.sh, 5 restarts, upgrade.sh again, a restart while the broker does not
-#             answer; no password in the journal from the first act of this branch on.
+#             runs in the journal), A8 of this branch on those lines (--since before them: FAIL; without: PASS and
+#             WARN), upgrade.sh of this branch with a full smoke test that fails on purpose (the rollback), upgrade.sh
+#             while systemd refuses every restart (the broker that still runs gets its listeners back), the real
+#             upgrade.sh (from 937ab4b with --cold: the cold backup stops the broker under the unit before the fix), 5
+#             restarts, upgrade.sh again, a restart while the broker does not answer; no password in the journal from
+#             the first act of this branch on.
 # Public sources only (this repository, images pinned by digest); throwaway generated credentials, masked line by
 # line before use; the artifact holds counts, check results and script logs (scrubbed), never a journal.
+# The push filter names this pull request's branch only. When the branch is merged, change it (for example to main
+# with a paths filter) or keep workflow_dispatch alone: on main this filter never matches.
 on:
   push:
     branches: [fix/no-password-in-logs-20261228]
@@ -20,6 +27,8 @@ concurrency:
 jobs:
   baseline:
     name: baseline (main 25a2352, before the fix)
+    # main 25a2352 does not change with this branch; the two runs above proved the defect. Run it by hand to see it again.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -76,12 +85,16 @@ jobs:
           - name: main 25a2352
             from: 25a2352d24a7973b200a1abdfa431c87ecfe1fe5
             slug: main-25a2352
+            upgrade: hot
+          # the first image's EMQX commit: its first upgrade.sh --cold stops the broker under the unit before the fix
           - name: 937ab4b
             from: 937ab4b15fb7d33ce89befa988cde3d1db4741b8
             slug: 937ab4b
+            upgrade: cold
     env:
       E2E_JOB: fixed from ${{ matrix.name }}
       E2E_FROM: ${{ matrix.from }}
+      E2E_UPGRADE: ${{ matrix.upgrade }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,14 +117,20 @@ jobs:
       - name: 2 restarts under the unit of the state before (password lines of earlier runs)
         timeout-minutes: 15
         run: tests/stop-path-e2e.sh restarts 2 before
+      - name: A8 of this branch on those lines (--since before them fails; the current run passes)
+        timeout-minutes: 10
+        run: tests/stop-path-e2e.sh a8-current-run
       - name: From here on this branch acts
         run: tests/stop-path-e2e.sh fix-arrives
       - name: upgrade.sh of this branch with a failing smoke test (the rollback path)
         timeout-minutes: 20
         run: tests/stop-path-e2e.sh upgrade-rollback
-      - name: upgrade.sh of this branch
+      - name: upgrade.sh of this branch while every restart is refused (the broker that still runs serves again)
         timeout-minutes: 20
-        run: tests/stop-path-e2e.sh upgrade fix
+        run: tests/stop-path-e2e.sh upgrade-restart-refused
+      - name: upgrade.sh of this branch (${{ matrix.upgrade }})
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh upgrade fix "$E2E_UPGRADE"
       - name: 5 restarts of emqx.service under load
         timeout-minutes: 20
         run: tests/stop-path-e2e.sh restarts 5 fixed

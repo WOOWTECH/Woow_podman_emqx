@@ -2,7 +2,8 @@
 """tests/test_stop_path_e2e.py: unit tests of tests/stop_path_e2e.py (the helpers of the stop-path run under load).
 
 The MQTT clients are tested against a stand-in broker in this process (threads, a loopback port); nothing else is
-started and nothing outside a temporary directory is written.
+started and nothing outside a temporary directory is written. The guard of tests/stop-path-e2e.sh is tested with an
+unknown phase, so that even past the guard the script only creates its scratch directories in a temporary directory.
 
   python3 tests/test_stop_path_e2e.py
 """
@@ -11,6 +12,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -313,6 +315,51 @@ class RecordTest(unittest.TestCase):
                     e2e.main(['expect', '--file', str(res / 'counts.jsonl'), '--label', 'L', '--key', key, '--op', op,
                               '--value', value])
                 self.assertEqual(cm.exception.code, code, key)
+
+    def test_summary_does_not_count_info_records_as_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            res = Path(d)
+            rows = [{'phase': 'p', 'name': 'a', 'ok': True}, {'phase': 'p', 'name': 'b', 'ok': False},
+                    {'phase': 'info', 'name': 'facts', 'ok': True}]
+            (res / 'checks.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                e2e.main(['summary', '--res', d, '--job', 'j'])
+            s = json.loads((res / 'summary.json').read_text())
+            self.assertEqual((s['checks'], s['passed'], s['failed'], s['info_records']), (2, 1, 1, 1))
+            self.assertEqual(s['failed_checks'], ['b'])
+            self.assertIn('1 of 2 checks passed, 1 failed (1 info record(s) besides, not counted as checks).',
+                          out.getvalue())
+
+
+class GuardTest(unittest.TestCase):
+    """tests/stop-path-e2e.sh refuses to run anywhere but on a GitHub-hosted runner. An unknown phase is asked for, so
+    that even past the guard the script only creates its scratch directories in a temporary directory."""
+    SCRIPT = Path(__file__).resolve().parent / 'stop-path-e2e.sh'
+
+    def run_script(self, **runner_env):
+        with tempfile.TemporaryDirectory() as d:
+            env = {k: v for k, v in os.environ.items() if k not in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT')}
+            env.update(E2E_WORK=d, **runner_env)
+            r = subprocess.run(['bash', str(self.SCRIPT), 'no-such-phase'], env=env, capture_output=True, text=True,
+                               timeout=60)
+            return r, sorted(p.name for p in Path(d).iterdir())
+
+    def test_refuses_outside_a_github_hosted_runner(self):
+        for runner_env in ({}, {'GITHUB_ACTIONS': 'true'}, {'RUNNER_ENVIRONMENT': 'github-hosted'},
+                           {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted'}):
+            r, created = self.run_script(**runner_env)
+            self.assertEqual(r.returncode, 2, runner_env)
+            self.assertIn('for a throwaway GitHub-hosted runner only', r.stderr, runner_env)
+            self.assertIn('nothing was done', r.stderr, runner_env)
+            self.assertEqual(created, [], runner_env)
+
+    def test_goes_on_on_a_github_hosted_runner(self):
+        r, created = self.run_script(GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('unknown phase no-such-phase', r.stderr)
+        self.assertNotIn('GitHub-hosted runner only', r.stderr)
+        self.assertEqual(created, ['private', 'results'])
 
 
 if __name__ == '__main__':

@@ -515,17 +515,20 @@ def cmd_scrub(a):
 
 def cmd_summary(a):
     res = Path(a.res)
-    checks = load_jsonl(res / 'checks.jsonl')
+    records = load_jsonl(res / 'checks.jsonl')
+    # records of the phase 'info' are recorded facts (they always pass), not checks
+    checks = [c for c in records if c['phase'] != 'info']
+    infos = [c for c in records if c['phase'] == 'info']
     counts = load_jsonl(res / 'counts.jsonl')
     restarts = load_jsonl(res / 'restarts.jsonl')
     status = load_status(res / 'clients-status.json') if (res / 'clients-status.json').exists() else {}
     summary = {'job': a.job, 'run_url': a.run_url, 'checks': len(checks), 'passed': sum(c['ok'] for c in checks),
                'failed': sum(not c['ok'] for c in checks), 'failed_checks': [c['name'] for c in checks if not c['ok']],
-               'counts': counts, 'restarts': restarts, 'clients': status.get('totals', {}),
+               'info_records': len(infos), 'counts': counts, 'restarts': restarts, 'clients': status.get('totals', {}),
                'gaps': status.get('gaps', [])}
     (res / 'summary.json').write_text(json.dumps(summary, indent=1))
     md = [f'## Stop path under load: {a.job}', '', f'{summary["passed"]} of {summary["checks"]} checks passed, '
-          f'{summary["failed"]} failed.', '',
+          f'{summary["failed"]} failed ({summary["info_records"]} info record(s) besides, not counted as checks).', '',
           '| count | since | MQTT password | wrong password (probe) | dashboard password | node cookie | hook crash lines '
           '| listener stops by the unit | stops | listener stop median s | stop median s | probe logins accepted: '
           'stopping / starting / elsewhere | journald suppressed |',

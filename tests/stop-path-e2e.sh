@@ -11,9 +11,14 @@
 #   install <commit>          the package at <commit> from a clone of the public repository (the state before)
 #   clients-start             8 clients of the package's MQTT user that keep reconnecting, and two probes
 #   restarts <n> <label>      n restarts of emqx.service while the clients connect
+#   a8-current-run            tests/smoke.sh of this checkout on the password lines that the restarts before left: with
+#                             --since before them A8 must fail; without, A8 counts the current run and passes (WARN)
 #   fix-arrives               remember the moment and the client counters before this checkout acts for the first time
 #   upgrade-rollback          upgrade.sh of this checkout with a full smoke test that fails on purpose: the rollback path
-#   upgrade <label>           upgrade.sh of this checkout; it must succeed
+#   upgrade-restart-refused   upgrade.sh of this checkout while systemd refuses every restart: the rollback cannot
+#                             restart the broker either, so the broker that still runs must get its listeners back
+#   upgrade <label> [cold]    upgrade.sh of this checkout (with --cold: the cold backup stops the broker under the unit
+#                             that runs); it must succeed
 #   frozen-restart            restart while the broker does not answer: the listener stop fails, the stop must not hang
 #   baseline-upgrade          upgrade.sh of the installed commit again: before the fix, A8 fails on the old lines
 #   assert-fixed | assert-baseline   the verdicts (counts only)
@@ -22,6 +27,12 @@
 # Environment: E2E_WORK (scratch directory of the run), E2E_REPO_URL (public repository of the commit to install).
 # Nothing secret is printed: values are compared in-process by tests/stop_path_e2e.py, which prints counts only.
 set -euo pipefail
+# A throwaway GitHub-hosted runner only. This repository is checked out on the hosts it serves, and on such a host this
+# script would install packages with sudo, change /etc and kernel settings, and restart, freeze and upgrade the broker.
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  echo 'tests/stop-path-e2e.sh: for a throwaway GitHub-hosted runner only (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted); nothing was done' >&2
+  exit 2
+fi
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 REPO=$(cd "$HERE/.." && pwd -P)
 WORK=${E2E_WORK:?set E2E_WORK to a scratch directory of the runner}
@@ -250,6 +261,7 @@ one_restart() {
 phase_restarts() {
   local n=${1:?usage: restarts <n> <label>} label=${2:?usage: restarts <n> <label>} i t
   t=$(now)
+  printf '%s\n' "$t" >"$WORK/restarts-$label.since"
   for i in $(seq 1 "$n"); do
     say "restart $i of $n ($label) while the clients connect"
     one_restart "$label-$i"
@@ -257,6 +269,29 @@ phase_restarts() {
   done
   count "restarts-$label" "$t"
   gate restarts
+}
+
+# a8-current-run: A8 of this checkout's tests/smoke.sh on the real password lines that the restarts under the unit
+# before the fix left (the state before; smoke.sh only reads, apart from its MQTT client containers). With --since
+# before those restarts the lines are in A8's window and must fail it: the FAIL path, on real leak lines. Without
+# --since A8 counts the current broker run: it passes, and the lines of the earlier runs are a WARN.
+phase_a8_current_run() {
+  local since rc_since=0 rc_plain=0
+  since=$(cat "$WORK/restarts-before.since")
+  say "tests/smoke.sh of this checkout on the journal that the restarts before the fix left (--since $since, then without)"
+  "$REPO/tests/smoke.sh" --since "$since" >"$RES/smoke-a8-since.log" 2>&1 || rc_since=$?
+  "$REPO/tests/smoke.sh" >"$RES/smoke-a8-current.log" 2>&1 || rc_plain=$?
+  grep -hE '^(PASS|FAIL|WARN) A8 ' "$RES/smoke-a8-since.log" "$RES/smoke-a8-current.log" || true
+  check a8 'the restarts under the unit before the fix left journal entries with the MQTT password' \
+    expect --label restarts-before --key journal_mqtt-password --op gt --value 0
+  check a8 "smoke.sh --since (before those restarts) fails A8 on them (smoke.sh rc $rc_since)" bash -c \
+    "test $rc_since != 0 && grep -F 'FAIL A8 the MQTT password appears in podman inspect, the emqx.service journal since' '$RES/smoke-a8-since.log'"
+  check a8 "smoke.sh without --since passes A8 on the current broker run (smoke.sh rc $rc_plain)" \
+    log_has "$RES/smoke-a8-current.log" 'PASS A8 no secret in the emqx.service journal since'
+  check a8 'and reports the lines of the earlier runs as a WARN' \
+    log_has "$RES/smoke-a8-current.log" 'WARN A8 a password appears in the emqx.service journal of an earlier broker run'
+  check a8 'smoke.sh without --since does not fail A8' log_lacks "$RES/smoke-a8-current.log" 'FAIL A8'
+  gate a8
 }
 
 phase_fix_arrives() {
@@ -296,21 +331,73 @@ EOF
   gate rollback
 }
 
+# upgrade-restart-refused: upgrade.sh of this checkout while systemd refuses every restart (a systemctl stand-in first
+# on PATH, for upgrade.sh and its children only). install.sh cannot restart the broker, so the upgrade fails; the
+# rollback puts the saved units back, stops the listeners and cannot restart the broker either. The broker that still
+# runs must get its listeners back and serve its clients, and upgrade.sh must say what happened.
+phase_upgrade_restart_refused() {
+  local shim=$WORK/refuse-restart t rc=0 old new
+  say 'upgrade.sh of this checkout while every systemctl restart is refused: the rollback cannot restart the broker'
+  mkdir -p "$shim"
+  cat >"$shim/systemctl" <<'EOF'
+#!/usr/bin/env bash
+# e2e stand-in: every restart is refused; everything else goes to the real systemctl
+for a in "$@"; do
+  if [[ $a == restart ]]; then echo 'e2e: systemctl restart refused on purpose' >&2; exit 1; fi
+done
+exec /usr/bin/systemctl "$@"
+EOF
+  chmod +x "$shim/systemctl"
+  old=$(container_id)
+  t=$(now)
+  (cd "$REPO" && PATH="$shim:$PATH" scripts/upgrade.sh) >"$RES/upgrade-restart-refused.log" 2>&1 || rc=$?
+  new=$(container_id)
+  mask_derived
+  tail -n 30 "$RES/upgrade-restart-refused.log"
+  check refused 'upgrade.sh failed: install.sh could not restart the broker' bash -c \
+    "test $rc != 0 && grep -F 'restart failed' '$RES/upgrade-restart-refused.log'"
+  check refused 'the rollback stopped the MQTT listeners before its restart' \
+    log_has "$RES/upgrade-restart-refused.log" 'stopped the MQTT listeners of woow-emqx first'
+  check refused 'the broker that still runs got its MQTT listeners back' \
+    log_has "$RES/upgrade-restart-refused.log" 'woow-emqx was not stopped: it still runs, and its MQTT listeners are open again'
+  check refused 'upgrade.sh says that the rollback could not restart the broker' \
+    log_has "$RES/upgrade-restart-refused.log" 'upgrade failed, and the rollback could not restart the broker'
+  check refused 'upgrade.sh does not claim a rollback' \
+    log_lacks "$RES/upgrade-restart-refused.log" 'the previous version is running again'
+  check refused 'the same broker container still runs' test "$old" = "$new"
+  check refused 'the saved emqx.container is back (no listener stop of its own)' unit_lacks_listener_stop
+  check refused 'the clients log in again: the listeners serve' wait_logins_after "$(now)" 60
+  check refused 'the broker is healthy' wait_healthy 60
+  count refused "$t"
+  check refused 'no journal entry holds the MQTT password since this upgrade started' \
+    expect --label refused --key journal_mqtt-password --op eq --value 0
+  gate refused
+}
+
 phase_upgrade() {
-  local label=${1:?usage: upgrade <label>} t rc=0 earlier=0
-  say "upgrade.sh of this checkout ($label)"
+  local label=${1:?usage: upgrade <label> [cold]} mode=${2:-hot} t rc=0 earlier=0 data
+  local -a args=()
+  case $mode in hot) ;; cold) args=(--cold) ;; *) echo "upgrade: unknown mode $mode (hot or cold)" >&2; return 2 ;; esac
+  say "upgrade.sh ${args[*]} of this checkout ($label)"
   # Password lines that earlier broker runs left in the journal (the state before wrote them under load).
   py count --label "earlier-$label" --dir "$PRIV" --out "$WORK/counts-earlier.jsonl" >/dev/null
   if py expect --file "$WORK/counts-earlier.jsonl" --label "earlier-$label" --key journal_mqtt-password --op gt --value 0; then
     earlier=1
   fi
   t=$(now)
-  (cd "$REPO" && scripts/upgrade.sh) >"$RES/upgrade-$label.log" 2>&1 || rc=$?
+  (cd "$REPO" && scripts/upgrade.sh "${args[@]}") >"$RES/upgrade-$label.log" 2>&1 || rc=$?
   mask_derived
   tail -n 30 "$RES/upgrade-$label.log"
   check "upgrade-$label" 'upgrade.sh succeeded (no rollback)' bash -c \
     "test $rc = 0 && grep -F 'upgrade complete' '$RES/upgrade-$label.log'"
   check "upgrade-$label" 'no rollback' log_lacks "$RES/upgrade-$label.log" 'rolling back'
+  if [[ $mode == cold ]]; then
+    check "upgrade-$label" 'the cold backup stopped the MQTT listeners before it stopped the broker' \
+      log_has "$RES/upgrade-$label.log" 'backup.sh: stopped the MQTT listeners of woow-emqx first'
+    data=$(sed -n 's/^upgrade.sh: pre-upgrade data backup: //p' "$RES/upgrade-$label.log" | tail -n 1)
+    check "upgrade-$label" 'the cold backup holds a copy of the data volume' bash -c \
+      "test -n '$data' && ls '$data'/woow_emqx_data-*.tar"
+  fi
   check "upgrade-$label" 'A8 passed on the journal since this upgrade started' \
     log_has "$RES/upgrade-$label.log" 'PASS A8 no secret in the emqx.service journal since'
   if ((earlier)); then
@@ -453,8 +540,10 @@ main() {
   case $phase in
     prep | userenv | secrets | install | restarts | upgrade | final) "phase_$phase" "$@" ;;
     clients-start) phase_clients_start ;;
+    a8-current-run) phase_a8_current_run ;;
     fix-arrives) phase_fix_arrives ;;
     upgrade-rollback) phase_upgrade_rollback ;;
+    upgrade-restart-refused) phase_upgrade_restart_refused ;;
     frozen-restart) phase_frozen_restart ;;
     baseline-upgrade) phase_baseline_upgrade ;;
     assert-fixed) phase_assert_fixed ;;
