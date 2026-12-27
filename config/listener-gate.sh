@@ -30,10 +30,14 @@
 #
 # A stop or restart that arrives while this gate runs (emqx.service is still "activating") skips ExecStop= as well,
 # the unit's listener stop and Quadlet's podman rm (systemd runs ExecStop= only for a service that finished starting):
-# systemd sends SIGTERM to this script and to conmon, which does not stop EMQX, kills what is left after
-# TimeoutStopSec=60, and Quadlet's ExecStopPost= removes the container. Such a stop takes up to about a minute and ends
-# EMQX without its own shutdown. The MQTT listeners are still closed then (this script opens them as its last step),
-# so no client can log in while the broker goes down.
+# systemd sends SIGTERM to this script and to conmon, and Quadlet's ExecStopPost= (podman rm -f) stops the broker
+# (EMQX's own shutdown, SIGKILL after 30 s) and removes it; the unit then ends "failed" (result signal). The e2e run
+# measured such a stop of a booted broker at about 2 s. The MQTT listeners are still closed then (this script opens
+# them as its last step), so no client can log in while that shutdown runs. Only a stop that lands in the moment
+# around the open (a call of this script already under way that opens them, or the open before systemd marks the unit
+# active, together about a second) shuts EMQX down with the listeners open and without the listener stop, as every
+# stop did before that stop existed. This script ends at once on the SIGTERM (no trap: a trap would wait for the call
+# under way, which can still open the listeners).
 #
 # The broker's answer is read from emqx eval's standard output only, from the line where the answer starts: lines
 # printed before it (warnings) are skipped, and podman's and nodetool's standard error never reaches the parser (it is
@@ -45,11 +49,10 @@ set -uo pipefail
 c=woow-emqx
 bound=${WOOW_EMQX_GATE_SECONDS:-300}
 attempt=${WOOW_EMQX_GATE_ATTEMPT_SECONDS:-60}
-# podman's and nodetool's standard error of the last call (kept apart from the answer)
-ERR=$(mktemp "${TMPDIR:-/tmp}/listener-gate.XXXXXX" 2>/dev/null) || ERR=''
+# podman's and nodetool's standard error of the last call (kept apart from the answer); in the user's runtime
+# directory, which a logout or reboot empties (systemd's SIGTERM ends the script before its EXIT trap)
+ERR=$(mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/listener-gate.XXXXXX" 2>/dev/null) || ERR=''
 trap '[[ -z $ERR ]] || rm -f -- "$ERR"' EXIT
-# systemd's SIGTERM (a stop while the gate runs): end after the current call, with the file above removed
-trap 'exit 143' TERM
 
 # The listener stop of the unit's ExecStop= (scripts/common.sh EMQX_STOP_LISTENERS_EVAL).
 STOP_EVAL='[{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <- emqx_listeners:list()].'

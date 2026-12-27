@@ -243,6 +243,7 @@ t_warnings_before_the_answer_and_podman_stderr_do_not_hide_it() {
   has "$OUT" 'rc=0'
   has "$OUT" ' s after the start: ssl:default tcp:default tcp:ngrok ws:default ws:entrance wss:default'
   [[ $(gate_calls) == 2 && $(stop_calls) == 0 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
+  [[ -z $(ls -A "$XDG_RUNTIME_DIR") ]] || die_t "the gate left files behind: $(ls -A "$XDG_RUNTIME_DIR")"
 }
 
 # podman's standard error never reaches the parser: an answer-shaped line there does not open anything.
@@ -377,10 +378,11 @@ run() {
   (
     set -euo pipefail
     T=$ROOT/$t
-    mkdir -p "$T/home" "$T/bin"
+    mkdir -p "$T/home" "$T/bin" "$T/run"
     write_podman_stub "$T/bin"
     STUB_STOP_EVAL=$(unit_stop_eval)
-    export HOME=$T/home STUB_CALLS=$T/calls STUB_STOP_EVAL
+    # the gate keeps podman's standard error in a file in the user's runtime directory
+    export HOME=$T/home STUB_CALLS=$T/calls STUB_STOP_EVAL XDG_RUNTIME_DIR=$T/run
     : >"$STUB_CALLS"
     export PATH="$T/bin:$PATH"
     unset STUB_RUNNING STUB_SEQ STUB_STOP_OUT STUB_PODMAN_STOP STUB_STDERR WOOW_EMQX_GATE_SECONDS \

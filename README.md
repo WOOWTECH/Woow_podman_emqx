@@ -289,10 +289,11 @@ container (or says that podman killed it when it did not stop within 30 s) and f
 `systemctl --user status emqx.service` shows the failed start, the journal has
 `listener-gate: ERROR: ...`, and systemd starts the broker again (`Restart=always`). A stop or restart
 that arrives while the gate still waits (the unit is "activating") skips `ExecStop=`: systemd runs it
-only for a service that finished starting. It sends SIGTERM, which does not stop EMQX, kills the broker
-after `TimeoutStopSec=60`, and Quadlet removes the container. Such a stop takes about a minute and ends
-EMQX without its own shutdown; the listeners are still closed then, so no client logs in while it goes
-down. The gate goes once the image refuses connections until the node is ready
+only for a service that finished starting. Quadlet's `ExecStopPost=` then stops and removes the broker
+(EMQX's own shutdown; about 2 s in the e2e run), and the unit shows as failed (result `signal`) until it
+starts again. The listeners are still closed then, so no client logs in during that shutdown; only a
+stop within about a second of the gate opening them shuts EMQX down with them open, as stops did before
+the listener stop. The gate goes once the image refuses connections until the node is ready
 ([emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356),
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)).
 

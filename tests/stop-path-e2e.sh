@@ -266,6 +266,14 @@ unit_state() {
     "$(systemctl --user show -p SubState --value emqx.service)"
 }
 is_state() { local s; s=$(unit_state); echo "emqx.service: $s"; [[ $s == "$1" ]]; }
+# no_bare_result_since <epoch>: no journal line of emqx.service since then is just "[]", what the unit's listener stop
+# (ExecStop=) prints when no listener runs
+no_bare_result_since() {
+  local n
+  n=$(journalctl --user -u emqx.service --since "@${1%.*}" -o cat --no-pager 2>/dev/null | grep -cxF '[]' || true)
+  echo "journal lines that are just [] since then: ${n:-0}"
+  [[ ${n:-0} == 0 ]]
+}
 # broker_running: the container woow-emqx runs
 broker_running() {
   local s
@@ -808,6 +816,10 @@ phase_stop_while_activating() {
   count stop-while-activating "$t0" >/dev/null
   check stop-while-activating 'ExecStop= did not run: no listener stop of the unit in this stop' \
     expect --label stop-while-activating --key listener_stops_by_the_unit --op eq --value 0
+  check stop-while-activating 'ExecStop= did not run: no bare [] line (its listener stop with no listener running)' \
+    no_bare_result_since "$t0"
+  check stop-while-activating 'the stop ended before TimeoutStopSec=60 (no SIGKILL wait)' python3 -c \
+    'import sys; print(f"{sys.argv[1]} s"); sys.exit(0 if float(sys.argv[1]) < 60 else 1)' "$took"
   check stop-while-activating 'no MQTT listener started in the held start or the stop' \
     expect --label stop-while-activating-held --key mqtt_listener_starts --op eq --value 0
   check stop-while-activating 'the start gate neither opened nor failed (it never ran)' gate_idle stop-while-activating-held

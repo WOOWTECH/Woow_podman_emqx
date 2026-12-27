@@ -256,9 +256,10 @@ broker 每次啟動，都要等帳號驗證與授權準備好之後才打開 MQT
 與健康檢查不必等它。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器、停止
 broker 容器（若 30 秒內停不下來而被 podman 強制結束，也會如實說明），並讓這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
 systemd 會再啟動 broker（`Restart=always`）。若在關卡還在等待時（單元仍是 "activating"）停止或重啟 broker，
-systemd 會跳過 `ExecStop=`（它只對已啟動完成的服務執行 `ExecStop=`）：它送出 SIGTERM（EMQX 不會因此停止），
-`TimeoutStopSec=60` 後強制結束 broker，再由 Quadlet 移除容器。這樣的停止約需一分鐘，EMQX 也不會走自己的
-關閉流程；此時監聽器仍是關閉的，所以 broker 停下期間沒有客戶端能登入。等映像本身在節點就緒前拒絕連線
+systemd 會跳過 `ExecStop=`（它只對已啟動完成的服務執行 `ExecStop=`）：接著由 Quadlet 的 `ExecStopPost=`
+停止並移除 broker（EMQX 自己的關閉流程；e2e 實測約 2 秒），單元在下次啟動前會顯示為失敗（result `signal`）。
+此時監聽器仍是關閉的，所以關閉期間沒有客戶端能登入；只有在關卡打開監聽器前後約一秒內的停止，才會在監聽器
+開著時關閉 EMQX，就像加上監聽器停止之前的每次停止一樣。等映像本身在節點就緒前拒絕連線
 （[emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356)、
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)），就可以拿掉這道關卡。
 

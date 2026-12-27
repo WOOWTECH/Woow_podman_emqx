@@ -59,11 +59,14 @@
   podman's own message), and exits 1: the start of `emqx.service` fails visibly (`listener-gate: ERROR: ...` in its
   journal) and `Restart=always` starts the broker again; it never runs with its listeners closed behind a successful
   start. A stop or restart that arrives while the gate still runs (`emqx.service` is "activating") skips `ExecStop=`
-  as well: systemd runs it only for a service that finished starting, sends SIGTERM (to the gate and to conmon, which
-  does not stop EMQX), kills what is left after `TimeoutStopSec=60`, and Quadlet's `ExecStopPost=` removes the
-  container. Such a stop takes about a minute and ends EMQX without its own shutdown (the e2e run records it); the
-  listeners are still closed then, or, when a call of the gate that was already under way opened them, authentication
-  and authorization are in place, and a killed EMQX logs no password. `scripts/upgrade.sh --cold` no longer starts
+  as well: systemd runs it only for a service that finished starting. It sends SIGTERM to the gate and to conmon,
+  Quadlet's `ExecStopPost=` (`podman rm -f`) stops the broker (EMQX's own shutdown) and removes it, and the unit ends
+  failed (result `signal`). The e2e phase `stop-while-activating` measured such a stop of a booted broker at 1.6 and
+  1.8 s, with no listener stop of the unit, no listener started, no password in the journal and no login that must
+  fail accepted. The listeners are still closed then, as the gate opens them as its last step; only a stop within
+  about a second of that open (a call of the gate already under way, or the open before systemd marks the unit
+  active) shuts EMQX down with them open, as every stop did before the listener stop. The gate ends at once on that
+  SIGTERM. `scripts/upgrade.sh --cold` no longer starts
   the broker under the installed units between its cold backup and its install (such a unit opened the listeners
   while the broker booted): it pulls the new images first, `scripts/backup.sh --cold --leave-stopped` leaves the
   broker stopped once the copy is made (a failed copy starts it again), `install.sh` starts it under the new units,

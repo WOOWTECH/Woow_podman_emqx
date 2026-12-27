@@ -165,7 +165,8 @@ fails=0
 erl_case() {
   local c=$1 expr=$2 out
   shift 2
-  if out=$(cd "$T" && GATE_CASE=$c GATE_EXPR=$expr timeout 120 erl -noshell -pa "$T" "$@" -eval 'gate_case:main()' 2>&1); then
+  # stdin from /dev/null: erl would otherwise read the input of the loop below and end it after its first call
+  if out=$(cd "$T" && GATE_CASE=$c GATE_EXPR=$expr timeout 120 erl -noshell -pa "$T" "$@" -eval 'gate_case:main()' 2>&1 </dev/null); then
     printf '%s\n' "$out"
   else
     printf '%s\n' "$out"
@@ -197,6 +198,7 @@ while IFS= read -r call; do
   printf '%s\n' "$call" >"$T/call-$i.expr"
   erl_case parse "$T/call-$i.expr"
 done < <(printf '%s\n' "$unit_stop" "$gate_stop" "$common_calls" "$e2e_check")
+if ((i != 5)); then echo "FAIL parsed $i calls, want 5 (the unit's stop, the gate's stop, two of scripts/common.sh, the e2e check)"; fails=$((fails + 1)); fi
 
 ((fails == 0)) && echo 'listener-gate-erlang: all cases passed' || echo "listener-gate-erlang: $fails case(s) failed"
 ((fails == 0))
