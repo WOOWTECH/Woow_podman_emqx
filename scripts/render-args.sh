@@ -33,8 +33,26 @@ render_args() {
   addr=$(ql_env_get WOOW_EMQX_NGROK_REMOTE_ADDR '')
   if [[ -n $addr ]]; then
     ql_assert_match WOOW_EMQX_NGROK_REMOTE_ADDR "$addr" '[A-Za-z0-9.-]+:[0-9]{1,5}'
-    RENDER_ARGS+=("EMQX_NGROK_REMOTE_ADDR=$addr")
+    if _ra_remote_addr_ok "$addr"; then
+      RENDER_ARGS+=("EMQX_NGROK_REMOTE_ADDR=$addr")
+    else
+      # Stored before the settings page checked the PaaS rule: config/ngrok.sh would not use it as a reserved
+      # address either. Render none (ngrok assigns a random address) rather than fail the install or upgrade.
+      ql_warn "WOOW_EMQX_NGROK_REMOTE_ADDR '$addr' is not host:port (a host of at least two DNS labels, a port 1-65535), ignored: ngrok assigns a random address. Fix it on the settings page"
+      RENDER_ARGS+=("EMQX_NGROK_REMOTE_ADDR=")
+    fi
   else
     RENDER_ARGS+=("EMQX_NGROK_REMOTE_ADDR=")
   fi
+}
+
+# _ra_remote_addr_ok HOST:PORT: the reserved TCP address rule of the PaaS service settings (host_port) and of
+# config/settings.json: a host of at least two DNS labels (1-63 letters, digits or '-', not starting or ending with
+# '-'; an IPv4 address has this shape too) of at most 253 characters, then a port 1-65535. Upper case is accepted.
+_ra_remote_addr_ok() {
+  # The letters are listed: a range like A-Z also matches other letters (full-width ones) in a UTF-8 locale.
+  local host=${1%:*} port=${1##*:} an='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' label
+  label="[$an]([$an-]{0,61}[$an])?"
+  [[ $1 == *:* && ${#host} -le 253 && $host =~ ^$label(\.$label)+$ && $port =~ ^[0123456789]{1,5}$ ]] || return 1
+  ((10#$port >= 1 && 10#$port <= 65535))
 }
