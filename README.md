@@ -281,9 +281,9 @@ application has started and authentication and authorization are initialized, th
 listener and checks that they run. A start or restart through `systemctl --user`, `install.sh`,
 `upgrade.sh` or the settings page returns once the listeners are open; the dashboard and the healthcheck
 do not wait for them. When the listeners cannot be opened (not within 300 s, or a listener does not
-start), the gate closes the ones that run and fails the start: `systemctl --user status emqx.service`
-shows the failed start, the journal has `listener-gate: ERROR: ...`, and systemd starts the broker again
-(`Restart=always`). The gate goes once the image refuses connections until the node is ready
+start), the gate closes the ones that run, stops the broker container and fails the start:
+`systemctl --user status emqx.service` shows the failed start, the journal has
+`listener-gate: ERROR: ...`, and systemd starts the broker again (`Restart=always`). The gate goes once the image refuses connections until the node is ready
 ([emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356),
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)).
 

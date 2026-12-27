@@ -89,8 +89,9 @@ PodmanArgs=--stop-timeout=30
 ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok
 # Open the MQTT listeners once authentication and authorization are ready (config/listener-gate.sh, installed by
 # scripts/install.sh). Bounded (300 s, within TimeoutStartSec=600). When it cannot open them it stops every listener
-# that runs and fails, so that this start fails visibly and Restart=always starts the broker again. A start or restart
-# by systemctl, install.sh, upgrade.sh or the settings page returns once the listeners are open.
+# that runs, then the broker container (podman stop), and fails, so that this start fails visibly and Restart=always
+# starts the broker again. A start or restart by systemctl, install.sh, upgrade.sh or the settings page returns once
+# the listeners are open.
 ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh
 # Stop the MQTT listeners before the broker shuts down, so that no client can log in while it stops.
 # EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that connects

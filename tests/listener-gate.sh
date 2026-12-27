@@ -5,9 +5,9 @@
 #
 #   - it retries while the broker does not answer or is not ready yet, and exits 0 once the listeners are open (the
 #     broker's answer may span lines, as emqx eval prints it with ~p);
-#   - it fails, after a stop of every listener that runs, when a listener does not start, when the broker booted with
-#     its listeners on, when the call raised, when they are not open within the time bound; at once when the
-#     container stops; a call that hangs is given up after the attempt bound;
+#   - it fails, after a stop of every listener that runs and then of the container (podman stop), when a listener
+#     does not start, when the broker booted with its listeners on, when the call raised, when they are not open
+#     within the time bound; at once when the container stops; a call that hangs is given up after the attempt bound;
 #   - the call it makes: readiness (emqx_machine, the authn and authz hooks) first, boot_modules back to EMQX's
 #     default, then emqx_listeners:start/0; its stop is the unit's ExecStop= call;
 #   - the unit boots the broker without its listeners and runs the gate; install.sh installs it.
@@ -44,7 +44,9 @@ gate_eval() { sed -n "/<<'ERL'\$/,/^ERL\$/p" "$GATE" | sed '1d;$d'; }
 #   failed   a listener did not start       ungated  the broker booted with its listeners on
 #   error    the call raised                hang     no answer (sleeps)
 #   stops    the container stops (then the broker does not answer)
-# Every call is appended to $STUB_CALLS: "gate <outcome>", "stop", or the podman command line.
+# `podman stop` stops the container (STUB_PODMAN_STOP=fail: it fails and the container runs on).
+# Every call is appended to $STUB_CALLS: "gate <outcome>", "stop" (the listener stop), "podman-stop <args>", or the
+# podman command line.
 write_podman_stub() {
   mkdir -p "$1"
   cat >"$1/podman" <<'PODMAN'
@@ -80,6 +82,10 @@ case ${1:-} in
       hang) exec sleep 300 ;;
       stops) : >"$STUB_CALLS.stopped"; echo "Node 'emqx@127.0.0.1' not responding to pings."; exit 1 ;;
     esac ;;
+  stop)
+    printf 'podman-stop %s\n' "${*:2}" >>"$STUB_CALLS"
+    [[ ${STUB_PODMAN_STOP:-ok} == ok ]] || exit 125
+    : >"$STUB_CALLS.stopped" ;;
   *) printf '%s\n' "$*" >>"$STUB_CALLS" ;;
 esac
 PODMAN
@@ -94,6 +100,17 @@ gate() {
 }
 gate_calls() { grep -c '^gate ' "$STUB_CALLS" || true; }
 stop_calls() { grep -c '^stop$' "$STUB_CALLS" || true; }
+container_stops() { grep -c '^podman-stop -t 30 woow-emqx$' "$STUB_CALLS" || true; }
+# listeners_then_container: the listener stop came first, then one podman stop of the container, nothing after it
+listeners_then_container() {
+  local l p n
+  l=$(grep -n '^stop$' "$STUB_CALLS" | head -n 1 | cut -d: -f1)
+  p=$(grep -n '^podman-stop ' "$STUB_CALLS" | head -n 1 | cut -d: -f1)
+  n=$(wc -l <"$STUB_CALLS")
+  if [[ -z $l || -z $p ]] || ((l >= p || p != n)) || [[ $(container_stops) != 1 ]]; then
+    die_t "want the listener stop, then one podman stop, last:"$'\n'"$(cat "$STUB_CALLS")"
+  fi
+}
 
 # ---- the gate ---------------------------------------------------------------------------------------------------
 
@@ -117,8 +134,20 @@ t_a_listener_that_does_not_start_fails_the_start_and_closes_the_others() {
   has "$OUT" 'rc=1'
   has "$OUT" 'listener-gate: ERROR: could not open the MQTT listeners of woow-emqx: {woow_gate,failed, {error,{failed_to_start,"ws:default(0.0.0.0:8083) : eaddrinuse"}}'
   has "$OUT" "listener-gate: stopped the MQTT listeners that ran: [{'tcp:default',ok},{'ws:default',ok}]"
+  has "$OUT" 'listener-gate: stopped woow-emqx (podman stop), so that systemd can start it again'
   has "$OUT" 'listener-gate: the MQTT listeners of woow-emqx stay closed and this start of the broker fails'
   [[ $(gate_calls) == 2 && $(stop_calls) == 1 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
+  listeners_then_container
+}
+
+# A podman stop that fails does not hide the failure: the gate says so and still exits 1.
+t_a_container_that_cannot_be_stopped_still_fails_the_start() {
+  export STUB_SEQ=failed STUB_PODMAN_STOP=fail
+  OUT=$(gate)
+  has "$OUT" 'rc=1'
+  has "$OUT" 'listener-gate: could not stop woow-emqx with podman stop; systemd stops it after TimeoutStopSec'
+  has "$OUT" 'stay closed and this start of the broker fails'
+  [[ $(stop_calls) == 1 && $(container_stops) == 1 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
 }
 
 # A broker that booted with its listeners on (the boot setting did not reach it) fails the start, its listeners
@@ -127,16 +156,17 @@ t_a_broker_that_booted_with_its_listeners_on_or_a_raising_call_fails_the_start()
   local o
   for o in ungated error; do
     : >"$STUB_CALLS"
-    rm -f "$STUB_CALLS.n"
+    rm -f "$STUB_CALLS.n" "$STUB_CALLS.stopped"
     export STUB_SEQ=$o
     OUT=$(gate)
     has "$OUT" 'rc=1' "$o"
     [[ $(gate_calls) == 1 && $(stop_calls) == 1 ]] || die_t "$o: calls:"$'\n'"$(cat "$STUB_CALLS")"
+    listeners_then_container
     has "$OUT" 'stay closed and this start of the broker fails' "$o"
   done
   has "$OUT" 'listener-gate: ERROR: could not open the MQTT listeners of woow-emqx: {woow_gate,error,error,badarg}'
   : >"$STUB_CALLS"
-  rm -f "$STUB_CALLS.n"
+  rm -f "$STUB_CALLS.n" "$STUB_CALLS.stopped"
   export STUB_SEQ=ungated
   OUT=$(gate)
   has "$OUT" 'listener-gate: ERROR: woow-emqx booted with its MQTT listeners on: the boot setting (ERL_AFLAGS) did not reach it'
@@ -149,6 +179,7 @@ t_not_ready_within_the_bound_fails_the_start() {
   has "$OUT" 'rc=1'
   has "$OUT" 'listener-gate: ERROR: the MQTT listeners of woow-emqx were not opened within 3 s (authentication or authorization not ready yet)'
   [[ $(stop_calls) == 1 ]] || die_t "no listener stop before the failure:"$'\n'"$(cat "$STUB_CALLS")"
+  listeners_then_container
   local s=${OUT##*s=}
   ((s >= 3 && s <= 8)) || die_t "it took $s s for a bound of 3 s"
 }
@@ -181,14 +212,14 @@ t_a_container_that_stops_fails_the_start_at_once() {
   OUT=$(gate)
   has "$OUT" 'rc=1'
   has "$OUT" "listener-gate: ERROR: woow-emqx stopped before its MQTT listeners were opened (the broker does not answer yet: Node 'emqx@127.0.0.1' not responding to pings.)"
-  [[ $(gate_calls) == 2 && $(stop_calls) == 0 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
+  [[ $(gate_calls) == 2 && $(stop_calls) == 0 && $(container_stops) == 0 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
   : >"$STUB_CALLS"
   rm -f "$STUB_CALLS.n" "$STUB_CALLS.stopped"
   export STUB_RUNNING=false STUB_SEQ=open
   OUT=$(gate)
   has "$OUT" 'rc=1'
   has "$OUT" 'woow-emqx stopped before its MQTT listeners were opened (no answer yet)'
-  [[ $(gate_calls) == 0 && $(stop_calls) == 0 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
+  [[ $(gate_calls) == 0 && $(stop_calls) == 0 && $(container_stops) == 0 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
 }
 
 # ---- the call ---------------------------------------------------------------------------------------------------
@@ -234,10 +265,12 @@ t_the_unit_boots_without_listeners_and_runs_the_gate() {
   bound=$(sed -nE 's/^bound=\$\{WOOW_EMQX_GATE_SECONDS:-([0-9]+)\}$/\1/p' "$GATE")
   attempt=$(sed -nE 's/^attempt=\$\{WOOW_EMQX_GATE_ATTEMPT_SECONDS:-([0-9]+)\}$/\1/p' "$GATE")
   timeout=$(sed -nE 's/^TimeoutStartSec=([0-9]+)$/\1/p' "$u")
-  # the bound, one attempt that starts just before it (plus its kill-after), the listener stop before a failure
+  # the bound, one attempt that starts just before it (plus its kill-after), then before a failure the listener stop
+  # (20 s + 5 s) and the podman stop of the container (45 s + 5 s)
   [[ -n $bound && -n $attempt && -n $timeout ]] || die_t "bound [$bound], attempt [$attempt] or TimeoutStartSec [$timeout] not found"
-  ((bound + attempt + 5 + 25 < timeout)) \
-    || die_t "gate bound $bound s + attempt $attempt s + 5 s + listener stop 25 s must stay under TimeoutStartSec=$timeout"
+  grep -qF 'timeout --kill-after=5 45 podman stop -t 30 "$c"' "$GATE" || die_t "the gate's podman stop is not bounded as assumed"
+  ((bound + attempt + 5 + 25 + 50 < timeout)) \
+    || die_t "gate bound $bound s + attempt $attempt s + 5 s + listener stop 25 s + podman stop 50 s must stay under TimeoutStartSec=$timeout"
 }
 
 run() {
@@ -253,7 +286,7 @@ run() {
     export HOME=$T/home STUB_CALLS=$T/calls STUB_STOP_EVAL
     : >"$STUB_CALLS"
     export PATH="$T/bin:$PATH"
-    unset STUB_RUNNING STUB_SEQ STUB_STOP_OUT WOOW_EMQX_GATE_SECONDS WOOW_EMQX_GATE_ATTEMPT_SECONDS
+    unset STUB_RUNNING STUB_SEQ STUB_STOP_OUT STUB_PODMAN_STOP WOOW_EMQX_GATE_SECONDS WOOW_EMQX_GATE_ATTEMPT_SECONDS
     "$t"
   ) >"$log" 2>&1
   rc=$?

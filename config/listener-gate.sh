@@ -17,9 +17,10 @@
 # Exit 0 once the listeners are open. Exit 1 when they cannot be opened: not within WOOW_EMQX_GATE_SECONDS (default
 # 300 s; the unit's TimeoutStartSec=600 covers it), a listener fails to start, the broker booted with its listeners
 # on (the boot setting did not reach it), or the container stopped. Before it exits 1 it stops every listener that
-# runs (systemd skips ExecStop= after a failed start). The start of emqx.service then fails visibly, and Restart=always
-# starts the broker again: it never runs with its listeners closed behind a successful start, and never opens them
-# before authentication and authorization.
+# runs, then the broker container (podman stop, EMQX's own shutdown): after a failed start systemd skips ExecStop=,
+# Quadlet's podman rm among them, and would kill the broker only after TimeoutStopSec. The start of emqx.service then
+# fails visibly, and Restart=always starts the broker again: it never runs with its listeners closed behind a
+# successful start, and never opens them before authentication and authorization.
 #
 # Prints a few lines to the unit's journal (listener names, times, errors); nothing secret.
 # Upstream: emqx/emqx#18356 (EMQX 5.8.12, 5.9.4, 5.10.5) and #18357 refuse connections until the node is ready.
@@ -91,8 +92,15 @@ elapsed() { local d=$((($(date +%s%N) - t0) / 100000000)); printf '%d.%d' $((d /
 fail() {
   say "ERROR: $*"
   local out
-  if running && out=$(emqx_eval 20 "$STOP_EVAL"); then
-    say "stopped the MQTT listeners that ran: $(tr -d '[:space:]' <<<"$out")"
+  if running; then
+    if out=$(emqx_eval 20 "$STOP_EVAL"); then
+      say "stopped the MQTT listeners that ran: $(tr -d '[:space:]' <<<"$out")"
+    fi
+    if timeout --kill-after=5 45 podman stop -t 30 "$c" >/dev/null 2>&1; then
+      say "stopped $c (podman stop), so that systemd can start it again"
+    else
+      say "could not stop $c with podman stop; systemd stops it after TimeoutStopSec"
+    fi
   fi
   say "the MQTT listeners of $c stay closed and this start of the broker fails"
   exit 1

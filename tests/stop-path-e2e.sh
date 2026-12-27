@@ -238,7 +238,7 @@ session_after_restart() {
   printf '%s\n' "${out#persistent session "$SESSION_ID": }" >"$WORK/session-across-$1"
   py rec --res "$RES" --phase info --name "persistent session across a restart ($1): $out" --rc 0
 }
-same_text() { printf '%s: %s\n%s: %s\n' "$1" "$(cat "$1")" "$2" "$(cat "$2")"; cmp -s "$1" "$2"; }
+same_text() { printf '%s: %s\n%s: %s\n' "${1##*/}" "$(cat "$1")" "${2##*/}" "$(cat "$2")"; cmp -s "$1" "$2"; }
 # journald_suppressed: messages of emqx.service that journald dropped (rate limit); the counts are complete when 0
 journald_suppressed() {
   local n
@@ -688,8 +688,10 @@ phase_settings_apply() {
 }
 
 # gate-fails: the start gate cannot open the listeners within its bound (a drop-in sets it to 1 s, shorter than the
-# broker's boot). The start must fail visibly, no MQTT listener may run and no client log in; systemd starts the broker
-# again (Restart=always). Without the drop-in the next restart opens the listeners.
+# broker's boot). The start must fail visibly, no MQTT listener may run and no client log in; the gate stops the
+# broker container itself (systemd skips ExecStop= after a failed start and would kill it only after
+# TimeoutStopSec=60), and systemd starts the broker again (Restart=always). Without the drop-in the next restart opens
+# the listeners.
 phase_gate_fails() {
   local t0 t1 rc=0 acc0 n0 n1 i states='' ok_before
   say 'the start gate fails (its bound set to 1 s by a drop-in): the start must fail visibly'
@@ -708,6 +710,8 @@ phase_gate_fails() {
   done
   n1=$(systemctl --user show -p NRestarts --value emqx.service)
   check gate-fails "systemctl --user restart failed (rc $rc after $(elapsed "$t0" "$t1") s)" test "$rc" != 0
+  check gate-fails 'the failed start ended within 45 s (no wait for TimeoutStopSec=60)' python3 -c \
+    'import sys; d = float(sys.argv[2]) - float(sys.argv[1]); print(f"{d:.1f} s"); sys.exit(0 if d < 45 else 1)' "$t0" "$t1"
   check gate-fails 'the unit never became active in the 45 s after it' bash -c "echo '$states'; ! grep -qw active <<<'$states'"
   # a manual restart sets NRestarts back to 0; from then on it counts the automatic restarts
   check gate-fails "systemd started the broker again on its own (Restart=always; NRestarts $n0 before, $n1 after)" \
@@ -722,6 +726,8 @@ phase_gate_fails() {
   journalctl --user -u emqx.service --since "@${t0%.*}" -o cat --no-pager 2>/dev/null | grep -E '^listener-gate: ' \
     >"$RES/gate-fails-gate.log" || true
   tail -n 5 "$RES/gate-fails-gate.log"
+  check gate-fails 'the gate stopped the broker container itself (podman stop)' \
+    log_has "$RES/gate-fails-gate.log" 'listener-gate: stopped woow-emqx (podman stop), so that systemd can start it again'
   say 'without the drop-in the next restart opens the listeners'
   rm -f "$GATE_DROPIN"
   systemctl --user daemon-reload

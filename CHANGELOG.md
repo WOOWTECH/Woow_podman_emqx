@@ -43,9 +43,11 @@
   `systemctl --user`, `install.sh`, `upgrade.sh` or the settings page returns once the listeners are open; the
   dashboard and the healthcheck (`/status` on the dashboard listener) do not wait for them. When the listeners cannot
   be opened (not within `WOOW_EMQX_GATE_SECONDS`, 300 s by default; a listener that does not start; a broker that
-  booted with its listeners on), the gate stops the listeners that run and exits 1: the start of `emqx.service` fails
-  visibly (`listener-gate: ERROR: ...` in its journal) and `Restart=always` starts the broker again; it never runs
-  with its listeners closed behind a successful start. The rollback of `upgrade.sh` to an older version removes the
+  booted with its listeners on), the gate stops the listeners that run, then the broker container (`podman stop`:
+  after a failed start systemd skips `ExecStop=`, Quadlet's `podman rm` among them, and would kill the broker only
+  after `TimeoutStopSec`), and exits 1: the start of `emqx.service` fails visibly (`listener-gate: ERROR: ...` in its
+  journal) and `Restart=always` starts the broker again; it never runs with its listeners closed behind a successful
+  start. The rollback of `upgrade.sh` to an older version removes the
   gate with the units of the failed upgrade. Upstream: EMQX refuses connections until the node is ready with
   [emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356) (5.8.12, 5.9.4, 5.10.5) and
   [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357); the gate and the `ERL_AFLAGS` line can go once the

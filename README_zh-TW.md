@@ -250,8 +250,8 @@ broker 每次啟動，都要等帳號驗證與授權準備好之後才打開 MQT
 都改不了），再由 `ExecStartPost=` 執行 `config/listener-gate.sh`（安裝為 `~/.config/emqx/listener-gate.sh`）：
 它等到 EMQX 的應用程式全部啟動、帳號驗證與授權都初始化完成，才打開所有啟用的監聽器，並確認它們都在執行。
 經由 `systemctl --user`、`install.sh`、`upgrade.sh` 或設定頁的啟動與重啟，會在監聽器打開後才返回；Dashboard
-與健康檢查不必等它。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器，並讓
-這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
+與健康檢查不必等它。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器、停止
+broker 容器，並讓這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
 systemd 會再啟動 broker（`Restart=always`）。等映像本身在節點就緒前拒絕連線
 （[emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356)、
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)），就可以拿掉這道關卡。
