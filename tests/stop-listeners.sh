@@ -16,7 +16,11 @@
 #   - scripts/uninstall.sh, run for real against the stand-ins: it stops the listeners only when its unit stop stops
 #     this package's broker (app_unit_broker_id), and gives them back when that broker still runs after the stop; a
 #     container named woow-emqx that no unit of this package runs (a compose-era broker) keeps its listeners, with or
-#     without --purge; --purge deletes nothing while this package's broker still runs.
+#     without --purge; --purge deletes nothing while this package's broker still runs;
+#   - scripts/migrate-legacy.sh --rollback, run for real against the stand-ins: the same guard before its unit stop (a
+#     woow-emqx that no unit of this package runs keeps its listeners when the rollback stops on it), a broker that its
+#     unit stop leaves running is removed with them still stopped, and one that the rollback leaves running when it
+#     stops gets them back.
 # The unit side (one ExecStop=, its place in the generated emqx.service, the time budget) is in tests/dryrun.local.sh.
 #
 # podman and systemctl are stand-ins on PATH: no container is created and no unit or user manager is touched. Two
@@ -39,18 +43,32 @@ hasnt() { [[ $1 != *"$2"* ]] || die_t "${3:-output} must not contain [$2] in:"$'
 
 # write_podman_stub <dir>: STUB_RUNNING (true | false | none = no such container), STUB_ID (default cid-1) and
 # STUB_LABEL (the container's PODMAN_SYSTEMD_UNIT label, default emqx.service; none = no label) answer `podman
-# container inspect`; once the systemctl stand-in carried out a stop ($STUB_CALLS.stopped), the container no longer
-# runs. STUB_EXEC (ok | partial | fail | hang | ignore-term) decides what `podman exec` does. `podman volume|network|
-# secret exists` find nothing. Every call is appended to $STUB_CALLS.
+# container inspect` and `podman inspect`; once the systemctl stand-in carried out a stop ($STUB_CALLS.stopped), the
+# container no longer runs, and `podman container exists` no longer finds it (Quadlet runs it with --rm); after `podman
+# rm` ($STUB_CALLS.removed) it is gone. A name listed in STUB_FOREIGN is another running container without a Quadlet
+# label (ID cid-<name>) that no stop of the stand-ins touches. STUB_EXEC (ok | partial | fail | hang | ignore-term)
+# decides what `podman exec` does. `podman volume|network|secret exists` find nothing; `podman --version` says 4.9.3.
+# Every call is appended to $STUB_CALLS.
 write_podman_stub() {
   mkdir -p "$1"
   cat >"$1/podman" <<'PODMAN'
 #!/usr/bin/env bash
 set -u
 printf '%s\n' "$*" >>"$STUB_CALLS"
+name=${!#}
 case ${1:-} in
-  container)
-    [[ ${STUB_RUNNING:-true} == none ]] && { echo 'Error: no such container woow-emqx' >&2; exit 125; }
+  --version) echo 'podman version 4.9.3' ;;
+  container | inspect)
+    if [[ " ${STUB_FOREIGN:-} " == *" $name "* ]]; then
+      [[ ${2:-} == exists ]] && exit 0
+      if [[ $* == *PODMAN_SYSTEMD_UNIT* ]]; then echo '<no value>'; elif [[ $* == *'.Id'* ]]; then echo "true cid-$name"; else echo true; fi
+      exit 0
+    fi
+    if [[ ${2:-} == exists ]]; then
+      [[ ${STUB_RUNNING:-true} != none && ! -e $STUB_CALLS.stopped && ! -e $STUB_CALLS.removed ]]
+      exit
+    fi
+    [[ ${STUB_RUNNING:-true} == none || -e $STUB_CALLS.removed ]] && { echo 'Error: no such container woow-emqx' >&2; exit 125; }
     running=${STUB_RUNNING:-true}
     [[ ! -e $STUB_CALLS.stopped ]] || running=false
     if [[ $* == *PODMAN_SYSTEMD_UNIT* ]]; then
@@ -68,6 +86,7 @@ case ${1:-} in
       hang) exec sleep 300 ;;
       ignore-term) trap '' TERM; sleep 300 ;;
     esac ;;
+  rm) : >"$STUB_CALLS.removed" ;;
   volume | network | secret) exit 1 ;;
 esac
 PODMAN
@@ -132,6 +151,22 @@ installed_units() {
 }
 # uninstall [options]: the real scripts/uninstall.sh against the stand-ins; prints its log, then "rc=<n>"
 uninstall() { local rc=0; "$REPO/scripts/uninstall.sh" "$@" 2>&1 || rc=$?; echo "rc=$rc"; }
+# migrated: what a cutover of scripts/migrate-legacy.sh leaves for its --rollback: the units installed, the migration
+# state (status cutover). The suffix is empty and the backup holds no rollback copy, so the rollback stops with an error
+# once it reaches the restore of the legacy container (after the units and the Quadlet leftovers are gone).
+migrated() {
+  installed_units
+  printf 'STATUS=cutover\nSUFFIX=\nBACKUP=%s\n' "$HOME/backup-of-the-attempt" >"$HOME/.local/state/woow-quadlet/emqx/migration.state"
+}
+# rollback [options]: the real scripts/migrate-legacy.sh --rollback --yes against the stand-ins (its preflight finds a
+# stand-in Quadlet generator); prints its log, then "rc=<n>"
+rollback() {
+  local rc=0
+  printf '#!/bin/sh\n' >"$HOME/quadlet" && chmod +x "$HOME/quadlet"
+  QL_QUADLET_BIN=$HOME/quadlet QL_USER_GENERATOR=$HOME/quadlet "$REPO/scripts/migrate-legacy.sh" --rollback --yes "$@" 2>&1 || rc=$?
+  echo "rc=$rc"
+}
+NO_RESTORE='neither the renamed container nor a rollback copy in'
 stop_eval_calls() { grep -cF "exec woow-emqx /opt/emqx/bin/emqx eval $(unit_eval)" "$STUB_CALLS" || true; }
 start_eval_calls() { grep -cF "exec woow-emqx /opt/emqx/bin/emqx eval $(start_eval)" "$STUB_CALLS" || true; }
 # line_in_calls <fixed string>: the number of the first line of $STUB_CALLS that holds it (empty when none)
@@ -518,13 +553,78 @@ t_uninstall_purge_deletes_nothing_while_this_packages_broker_still_runs() {
 }
 
 # scripts/migrate-legacy.sh: the cutover stops the legacy broker's listeners before podman stop (no unit does it for
-# that container) and gives them back if the stop fails; its rollback stops the Quadlet broker's before the units go.
+# that container) and gives them back if the stop fails; its rollback stops them only for this package's broker, right
+# before the unit stop, with the hook that gives them back armed first.
 # shellcheck disable=SC2016 # literal code
 t_migrate_legacy_stops_the_listeners_of_the_legacy_broker_first() {
   in_order scripts/migrate-legacy.sh 'DOWN_FROM=$(now_s)' 'legacy_id=$(app_broker_id "$container")' \
     'app_stop_listeners "$container"' 'if ! podman stop -t 60 "$container" >/dev/null; then' \
     'app_listeners_back "$legacy_id" "$container" || true' '! running "$container" || ql_die "$container is still running"'
-  in_order scripts/migrate-legacy.sh 'rollback() {' 'app_confirm ROLLBACK' 'app_stop_listeners' 'ql_uninstall_units "$APP"'
+  in_order scripts/migrate-legacy.sh 'rollback() {' 'app_confirm ROLLBACK' 'broker=$(app_unit_broker_id)' \
+    'if [[ -n $broker ]]; then' 'app_stop_listeners' 'ql_cleanup listeners_back rollback_listeners_back "$broker"' \
+    'ql_uninstall_units "$APP"' 'not a Quadlet leftover' 'app_legacy_restore'
+}
+
+# The rollback's regression: it stopped the listeners of any running woow-emqx, and when that container was not a Quadlet
+# leftover it stopped with an error and nothing gave them back. A compose-era woow-emqx (no Quadlet label) next to this
+# package's installed units keeps its listeners whether the unit is active or not: no podman exec at all.
+t_migrate_rollback_leaves_the_listeners_of_a_woow_emqx_that_no_unit_stop_stops_alone() {
+  local active
+  for active in inactive active; do
+    migrated
+    : >"$STUB_CALLS"
+    export STUB_RUNNING=true STUB_LABEL=none STUB_UNIT_ACTIVE=$active STUB_STOP=noop STUB_EXEC=ok
+    OUT=$(rollback)
+    has "$OUT" 'rc=1' "unit $active"
+    has "$OUT" 'migrate-legacy.sh: ERROR: container woow-emqx exists and is not a Quadlet leftover; resolve it by hand' "unit $active"
+    hasnt "$OUT" 'MQTT listeners' "unit $active"
+    [[ -z $(execs) ]] || die_t "unit $active: podman exec was called:"$'\n'"$(execs)"
+  done
+}
+
+# This package's broker: its listeners are stopped once, right before the unit stop, which removes it; nothing gives
+# them back, and the rollback goes on to the restore of the legacy container.
+t_migrate_rollback_stops_the_listeners_of_this_packages_broker_right_before_its_unit_stop() {
+  migrated
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=ok STUB_EXEC=ok
+  OUT=$(rollback)
+  has "$OUT" 'migrate-legacy.sh: stopped the MQTT listeners of woow-emqx first'
+  has "$OUT" "$NO_RESTORE"
+  hasnt "$OUT" 'not a Quadlet leftover'
+  hasnt "$OUT" 'open again'
+  [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 0 ]] || die_t "listener calls:"$'\n'"$(execs)"
+  local s u
+  s=$(line_in_calls "eval $(unit_eval)") u=$(line_in_calls 'systemctl --user stop emqx.service')
+  ordered "$s" "$u" || die_t "listener stop (call $s) before the unit stop (call $u):"$'\n'"$(cat "$STUB_CALLS")"
+  ! grep -q '^rm ' "$STUB_CALLS" || die_t "a container was removed although the unit stop removed the broker"
+}
+
+# The unit stop fails and leaves this package's broker running. With the default legacy name it is the Quadlet leftover
+# that the rollback removes: with its listeners still stopped (no reopening before podman rm). With another legacy
+# name (--container), the rollback stops on that container while the broker still runs: it gets its listeners back.
+t_migrate_rollback_removes_or_gives_back_a_broker_that_its_unit_stop_leaves_running() {
+  migrated
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=fail STUB_EXEC=ok
+  OUT=$(rollback)
+  has "$OUT" 'stopped the MQTT listeners of woow-emqx first' 'default name'
+  has "$OUT" "$NO_RESTORE" 'default name'
+  hasnt "$OUT" 'open again' 'default name'
+  [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 0 ]] || die_t "default name: listener calls:"$'\n'"$(execs)"
+  local s u r b
+  s=$(line_in_calls "eval $(unit_eval)") u=$(line_in_calls 'systemctl --user stop emqx.service') r=$(line_in_calls 'rm -f woow-emqx')
+  ordered "$s" "$u" "$r" || die_t "default name: order listener stop $s, unit stop $u, podman rm $r:"$'\n'"$(cat "$STUB_CALLS")"
+  rm -f -- "$STUB_CALLS.removed"
+  migrated
+  : >"$STUB_CALLS"
+  export STUB_FOREIGN=legacy-x
+  OUT=$(rollback --container legacy-x)
+  has "$OUT" 'rc=1' 'other name'
+  has "$OUT" 'migrate-legacy.sh: ERROR: container legacy-x exists and is not a Quadlet leftover; resolve it by hand' 'other name'
+  has "$OUT" 'migrate-legacy.sh: WARNING: woow-emqx was not stopped: it still runs, and its MQTT listeners are open again' 'other name'
+  [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 1 ]] || die_t "other name: listener calls:"$'\n'"$(execs)"
+  s=$(line_in_calls "eval $(unit_eval)") u=$(line_in_calls 'systemctl --user stop emqx.service') b=$(line_in_calls "eval $(start_eval)")
+  ordered "$s" "$u" "$b" || die_t "other name: order listener stop $s, unit stop $u, back $b"
+  ! grep -q '^rm ' "$STUB_CALLS" || die_t "other name: a container was removed"
 }
 
 run() {
@@ -540,8 +640,9 @@ run() {
     export HOME=$T/home STUB_CALLS=$T/calls XDG_RUNTIME_DIR=$T/run
     : >"$STUB_CALLS"
     export PATH="$T/bin:$PATH"
-    unset STUB_RUNNING STUB_EXEC STUB_ID STUB_LABEL STUB_UNIT_ACTIVE STUB_STOP QL_DRY_RUN QL_LOG_PREFIX QL_STATE_ROOT \
-      QL_CONFIG_ROOT QL_SYSTEMD_USER_DIR QL_QUADLET_DIR
+    unset STUB_RUNNING STUB_EXEC STUB_ID STUB_LABEL STUB_UNIT_ACTIVE STUB_STOP STUB_FOREIGN QL_DRY_RUN QL_LOG_PREFIX \
+      QL_STATE_ROOT QL_CONFIG_ROOT QL_SYSTEMD_USER_DIR QL_QUADLET_DIR QL_QUADLET_BIN QL_USER_GENERATOR QL_SD_PRIVATE \
+      QL_LOCK_HELD
     "$t"
   ) >"$log" 2>&1
   rc=$?
