@@ -1,20 +1,20 @@
-# Rehearsal of `scripts/migrate-legacy.sh` on toypark1234, 2026-09-14
+# Rehearsal of `scripts/migrate-legacy.sh` on a rehearsal host, 2026-09-14
 
 Evidence for the P6 migration script. Nothing in this file is a plan: every line below is output
-from a real run. `woowtechopenclaw` was **not** touched — it was read, read-only, for the facts the
+from a real run. The reference machine was **not** touched — it was read, read-only, for the facts the
 script depends on (image id, restart policy, published ports, node name, writable-layer size).
 
 ## What was stood up
 
 The compose deployment of this repository's own `compose-final` tag, in `~/p6-rehearsal-emqx`, with
-the untracked `docker-compose.autostart.yml` overlay that openclaw carries (`{emqx: {restart:
+the untracked `docker-compose.autostart.yml` overlay that the reference machine carries (`{emqx: {restart:
 always}}`) — so the rehearsal container really has the restart policy that makes this stack the hard
-one. Isolated high ports, all on `127.0.0.1` as openclaw publishes them:
+one. Isolated high ports, all on `127.0.0.1` as the reference machine publishes them:
 
-| | openclaw | rehearsal |
+| | reference machine | rehearsal |
 |---|---|---|
 | MQTT / MQTTS / WS / WSS / dashboard | 1883 / 8883 / 8083 / 8084 / 18083 | 41883 / 48883 / 48083 / 48084 / 41808 |
-| container, volumes, network | `woow-emqx`, `woow_emqx_data`, `woow_emqx_log`, `woow_emqx_network` | the same (toypark had none of those names) |
+| container, volumes, network | `woow-emqx`, `woow_emqx_data`, `woow_emqx_log`, `woow_emqx_network` | the same (the rehearsal host had none of those names) |
 | image | `docker.io/emqx/emqx:5.8.9` id `3f60addfad2b` | the same id |
 | restart policy | `always` | `always` |
 | node name | `emqx@127.0.0.1` | `emqx@127.0.0.1` |
@@ -32,7 +32,7 @@ Node 'emqx@127.0.0.1' 5.8.9 is started
 
 ## How the `capture` path was reached without touching `podman-restart.service`
 
-toypark's `podman-restart.service` is **disabled** and was left that way — `systemctl --user
+The rehearsal host's `podman-restart.service` is **disabled** and was left that way — `systemctl --user
 is-enabled podman-restart.service` still answers `disabled` on that host. `ql_podman_restart_enabled`
 is the single place the library asks that question, so the decision boundary was shimmed: a wrapper
 first on `PATH` that answers exactly
@@ -95,7 +95,7 @@ IMAGE_ARGV_INDEX=57
 
 ```
 adopted woow_emqx_data in place: mountpoint|CreatedAt|inode unchanged
-  (/home/toypark1234/.local/share/containers/storage/volumes/woow_emqx_data/_data
+  (~/.local/share/containers/storage/volumes/woow_emqx_data/_data
    |2026-09-14 02:32:00.389631511 +0800 CST|1049717)
 adopted woow_emqx_log in place: mountpoint|CreatedAt|inode unchanged
   (.../woow_emqx_log/_data|2026-09-14 02:32:00.700892189 +0800 CST|1049719)
@@ -185,7 +185,7 @@ rc=0
    /proc/1504170 -> /usr/bin/conmon --api-version 1 -c 2fc181900fd4...
    ```
 
-   and held for as long as the container runs. Two of toypark's twelve app locks were held that way
+   and held for as long as the container runs. Two of the rehearsal host's twelve app locks were held that way
    (`emqx` and `odoo18`), so this is not specific to this repo. The worst consequence is that
    `--rollback` is refused. The vendored library was not edited (decision D8); everything in this
    repo's migration that could start a container went through `app_unlocked`, which closed the
@@ -219,10 +219,10 @@ found.
 
 ## Re-rehearsed against quadlet-lib 1.5.0
 
-The whole rehearsal above was run again on toypark1234 on 2026-09-14 after `main` moved to
+The whole rehearsal above was run again on the rehearsal host on 2026-09-14 after `main` moved to
 quadlet-lib 1.5.0 and `app_unlocked` was removed, because the lock change touches exactly the path
 the rehearsal exercises. Same shape: this repo's `compose-final` tag in `~/p6-rebase-emqx` with the
-`restart: always` overlay, openclaw's object names, the same isolated high ports, and the same
+`restart: always` overlay, the reference machine's object names, the same isolated high ports, and the same
 `systemctl is-enabled` shim to reach the capture path on a host whose `podman-restart.service` is
 genuinely disabled.
 

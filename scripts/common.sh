@@ -16,7 +16,7 @@ CONTAINERS=("woow-emqx:emqx.service" "woow-emqx-entrance:emqx-entrance.service" 
 ENV_CREDENTIAL_ALLOW=''
 # scripts/migrate-legacy.sh, capture path (STANDARD 7a): containers whose own deploy or upgrade
 # script writes into the running container, so a capture must commit the writable layer first.
-# EMQX writes only into its two volumes; the live openclaw container measures 11 336 bytes.
+# EMQX writes only into its two volumes; the reference machine's live container measures 11 336 bytes.
 LEGACY_COMMIT_ALWAYS=''
 # ...and the measured writable-layer size above which any container is committed anyway.
 LEGACY_COMMIT_RW_BYTES=1048576

@@ -31,7 +31,7 @@
 #                      are kept), bring the legacy container back and start it
 #
 # Rollback shape (STANDARD 7a): woow-emqx is the one container in the fleet whose restart policy
-# is `always`, and on woowtechopenclaw the user unit podman-restart.service is enabled - at boot
+# is `always`, and on the reference machine the user unit podman-restart.service is enabled - at boot
 # it runs `podman start --all --filter restart-policy=always`. A renamed-and-stopped woow-emqx
 # would therefore revive at the next boot and fight the new Quadlet container for its name, its
 # five ports and both volumes, and podman 4.9.3 cannot clear a restart policy in place (podman
