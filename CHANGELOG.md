@@ -10,7 +10,11 @@
   the rollback of `scripts/migrate-legacy.sh` (the cutover stops the legacy container with `podman stop`). When the
   stop or restart that follows fails and the same broker still runs, `app_listeners_back` opens its listeners again,
   so that it keeps serving; the rollback of `scripts/upgrade.sh` then stops with its own message instead of
-  reporting a rollback. EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that
+  reporting a rollback. `scripts/uninstall.sh` stops the listeners only when its unit stop stops this package's
+  broker (`app_unit_broker_id`: this package installed `emqx.container`, `emqx.service` is active and its
+  `PODMAN_SYSTEMD_UNIT` label is on the running `woow-emqx`), so another container of that name, such as a
+  compose-era broker on a host without these units, keeps its listeners; when the broker still runs after the unit
+  stop, it gets them back, and `--purge` then stops before it deletes anything. EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that
   logged in during that window crashed the authentication hook, and EMQX logged the failed call with its arguments,
   the client's password included; the smoke test's A8 then failed and `upgrade.sh` rolled back. The calls
   (`emqx_listeners:stop_listener/1` for each running listener, what `emqx ctl listeners stop` does, and

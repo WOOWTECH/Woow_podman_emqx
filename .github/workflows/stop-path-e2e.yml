@@ -10,7 +10,8 @@ name: Stop path under load (e2e)
 #             while systemd refuses every restart (the broker that still runs gets its listeners back), the real
 #             upgrade.sh (from 937ab4b with --cold: the cold backup stops the broker under the unit before the fix), 5
 #             restarts, upgrade.sh again, a restart while the broker does not answer; no password in the journal from
-#             the first act of this branch on.
+#             the first act of this branch on. Then uninstall.sh of this branch: of the package broker (listeners
+#             stopped first), and with a container named woow-emqx that no unit runs (its listeners stay open).
 # Public sources only (this repository, images pinned by digest); throwaway generated credentials, masked line by
 # line before use; the artifact holds counts, check results and script logs (scrubbed), never a journal.
 # The push filter names this pull request's branch only. When the branch is merged, change it (for example to main
@@ -143,6 +144,12 @@ jobs:
       - name: Verdict (no password in the journal since this branch acted)
         if: ${{ !cancelled() }}
         run: tests/stop-path-e2e.sh assert-fixed
+      - name: uninstall.sh of this branch (the package broker under its unit)
+        timeout-minutes: 10
+        run: tests/stop-path-e2e.sh uninstall-unit
+      - name: uninstall.sh of this branch with a woow-emqx that no unit runs (compose-era)
+        timeout-minutes: 10
+        run: tests/stop-path-e2e.sh uninstall-foreign
       - name: Summary and scrub
         if: always()
         run: tests/stop-path-e2e.sh final

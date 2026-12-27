@@ -20,6 +20,10 @@
 #   upgrade <label> [cold]    upgrade.sh of this checkout (with --cold: the cold backup stops the broker under the unit
 #                             that runs); it must succeed
 #   frozen-restart            restart while the broker does not answer: the listener stop fails, the stop must not hang
+#   uninstall-unit            uninstall.sh of this checkout while the package broker runs under emqx.service: it stops
+#                             the listeners first, and the unit stop stops the broker
+#   uninstall-foreign         a container named woow-emqx that no unit runs (a compose-era broker on a host without
+#                             these units): uninstall.sh must leave its listeners open
 #   baseline-upgrade          upgrade.sh of the installed commit again: before the fix, A8 fails on the old lines
 #   assert-fixed | assert-baseline   the verdicts (counts only)
 #   final                     stop the clients, summary, scrub every generated value from the results
@@ -92,6 +96,48 @@ freeze_broker() {
 first_line_stopped() { printf '%s\n' "$1"; head -n 1 <<<"$1" | grep -q 'T (stopped)'; }
 mask_derived() { py mask woow-emqx-mqtt-bootstrap woow-emqx-ngrok-authtoken; }
 container_id() { podman container inspect --format '{{.Id}}' woow-emqx 2>/dev/null || echo none; }
+# broker_gone: no container named woow-emqx exists
+broker_gone() {
+  if podman container exists woow-emqx; then
+    podman ps -a --filter 'name=^woow-emqx$' --format '{{.Names}} {{.Status}}'
+    return 1
+  fi
+  echo 'no container woow-emqx'
+}
+# listeners_open: every enabled listener of woow-emqx runs, tcp:default among them; prints the running ones, then the
+# enabled ones that do not run (emqx eval prints the term with ~p: whitespace is dropped before the comparison)
+LISTENERS_EVAL='{[Id || {Id, #{running := true}} <- emqx_listeners:list()], [Id || {Id, #{enable := true, running := false}} <- emqx_listeners:list()]}.'
+listeners_open() {
+  local out flat
+  out=$(timeout --kill-after=5 30 podman exec woow-emqx /opt/emqx/bin/emqx eval "$LISTENERS_EVAL" 2>&1) || { echo "$out"; return 1; }
+  flat=$(tr -d '[:space:]' <<<"$out")
+  echo "$flat"
+  [[ $flat == "{["*"'tcp:default'"*"],[]}" ]]
+}
+# container_runs <id>: woow-emqx runs, and it is the container with that ID
+container_runs() {
+  local s
+  s=$(podman container inspect --format '{{.State.Running}} {{.Id}}' woow-emqx 2>&1)
+  echo "$s"
+  [[ -n $1 && $s == "true $1" ]]
+}
+# no_unit_label: woow-emqx carries no PODMAN_SYSTEMD_UNIT label (no Quadlet unit runs it)
+no_unit_label() {
+  local l
+  l=$(podman container inspect --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' woow-emqx 2>&1)
+  echo "PODMAN_SYSTEMD_UNIT=[$l]"
+  [[ -z $l || $l == '<no value>' ]]
+}
+# wait_listeners_open <seconds>
+wait_listeners_open() {
+  local deadline=$((SECONDS + $1))
+  while ((SECONDS < deadline)); do
+    if listeners_open >/dev/null 2>&1; then listeners_open; return 0; fi
+    sleep 2
+  done
+  echo "the listeners of woow-emqx are not all open after $1 s"
+  listeners_open
+}
 # wait_healthy <seconds>: the broker's own healthcheck passes
 wait_healthy() {
   local deadline=$((SECONDS + $1))
@@ -442,6 +488,56 @@ phase_frozen_restart() {
   gate frozen
 }
 
+# uninstall-unit: uninstall.sh of this checkout while the package broker runs under emqx.service and the clients
+# connect. Its unit stop stops this package's broker, so it stops the listeners first; the stop works, so nothing opens
+# them again.
+phase_uninstall_unit() {
+  local t rc=0
+  say 'uninstall.sh of this checkout while the package broker runs under emqx.service and the clients connect'
+  t=$(now)
+  (cd "$REPO" && scripts/uninstall.sh) >"$RES/uninstall-unit.log" 2>&1 || rc=$?
+  mask_derived
+  tail -n 30 "$RES/uninstall-unit.log"
+  check uninstall-unit "uninstall.sh succeeded (rc $rc)" test "$rc" = 0
+  check uninstall-unit 'it stopped the MQTT listeners of the package broker first' \
+    log_has "$RES/uninstall-unit.log" 'uninstall.sh: stopped the MQTT listeners of woow-emqx first'
+  check uninstall-unit 'it did not open them again (the unit stop stopped the broker)' \
+    log_lacks "$RES/uninstall-unit.log" 'open again'
+  check uninstall-unit 'the broker container is gone' broker_gone
+  check uninstall-unit 'emqx.container is removed' test ! -e "$UNIT_FILE"
+  count uninstall-unit "$t"
+  check uninstall-unit 'the unit stopped once' expect --label uninstall-unit --key stops --op eq --value 1
+  check uninstall-unit 'no journal entry holds the MQTT password since the uninstall started' \
+    expect --label uninstall-unit --key journal_mqtt-password --op eq --value 0
+  check uninstall-unit 'no login with a wrong password or without credentials accepted while the broker stopped' \
+    expect --label uninstall-unit --key probe_accepted_in_stops --op eq --value 0
+  gate uninstall-unit
+}
+
+# uninstall-foreign: a container named woow-emqx that no unit of this package runs, on a host without these units (a
+# compose-era broker; the package's own image, its default configuration, no published port): uninstall.sh must leave
+# its listeners open and the container running. Before this checkout, uninstall.sh stopped them and never gave them
+# back.
+phase_uninstall_foreign() {
+  local image id rc=0
+  image=$(sed -n 's/^Image=//p' "$REPO/quadlet/emqx.container")
+  say "a broker container named woow-emqx outside any unit ($image), then uninstall.sh of this checkout"
+  check uninstall-foreign 'no unit of this package is installed' test ! -e "$UNIT_FILE"
+  id=$(podman run -d --name woow-emqx "$image" 2>&1) || true
+  check uninstall-foreign 'the broker container runs' container_runs "$id"
+  check uninstall-foreign 'no unit runs it (no PODMAN_SYSTEMD_UNIT label)' no_unit_label
+  check uninstall-foreign 'its MQTT listeners open' wait_listeners_open 180
+  gate uninstall-foreign
+  (cd "$REPO" && scripts/uninstall.sh) >"$RES/uninstall-foreign.log" 2>&1 || rc=$?
+  tail -n 30 "$RES/uninstall-foreign.log"
+  check uninstall-foreign "uninstall.sh succeeded (rc $rc)" test "$rc" = 0
+  check uninstall-foreign 'it did not touch the listeners' log_lacks "$RES/uninstall-foreign.log" 'MQTT listeners'
+  check uninstall-foreign 'the same container still runs' container_runs "$id"
+  check uninstall-foreign 'its MQTT listeners are all still open' listeners_open
+  podman rm -f -t 10 woow-emqx >/dev/null 2>&1 || true
+  gate uninstall-foreign
+}
+
 phase_baseline_upgrade() {
   local rc=0
   say 'upgrade.sh of the installed commit again, after the restarts (before the fix: A8 counts the whole journal)'
@@ -545,6 +641,8 @@ main() {
     upgrade-rollback) phase_upgrade_rollback ;;
     upgrade-restart-refused) phase_upgrade_restart_refused ;;
     frozen-restart) phase_frozen_restart ;;
+    uninstall-unit) phase_uninstall_unit ;;
+    uninstall-foreign) phase_uninstall_foreign ;;
     baseline-upgrade) phase_baseline_upgrade ;;
     assert-fixed) phase_assert_fixed ;;
     assert-baseline) phase_assert_baseline ;;

@@ -228,6 +228,21 @@ app_broker_id() {
   if [[ $state == true ]]; then printf '%s' "$id"; fi
 }
 
+# app_unit_broker_id: the ID of the running woow-emqx when this package's emqx.service runs it, so that a stop of that
+# unit stops it: this package installed the unit (its manifest records emqx.container), the unit is active, and the
+# container carries the unit's PODMAN_SYSTEMD_UNIT label (Quadlet sets it). Nothing otherwise, for example for a
+# compose-era broker of the same name on a host without these units, or a container that outlived its unit.
+app_unit_broker_id() {
+  local id label
+  id=$(app_broker_id)
+  [[ -n $id ]] || return 0
+  grep -qE '/emqx\.container$' "$(app_state_dir)/manifest" 2>/dev/null || return 0
+  label=$(podman container inspect --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' "$id" 2>/dev/null) || return 0
+  [[ $label == emqx.service ]] || return 0
+  systemctl --user is-active --quiet emqx.service || return 0
+  printf '%s' "$id"
+}
+
 # app_stop_listeners [container]: stop the broker's MQTT listeners now. Silent when the broker does not run; under
 # QL_DRY_RUN=1 it only says what it would do. A broker that does not answer only gets a warning: the stop goes on.
 # shellcheck disable=SC2120 # the container is optional (default woow-emqx)
@@ -244,12 +259,14 @@ app_stop_listeners() {
   return 0
 }
 
-# app_listeners_back <id> [container]: after app_stop_listeners, when the stop or restart that followed it failed: if
-# the broker container with that ID still runs, open its listeners again (every enabled listener that does not run),
-# so that it keeps serving its clients, as it did before. Returns 0 when that broker no longer runs or serves again,
-# 1 when it still runs with a listener stopped.
+# app_listeners_back <id> [container]: after app_stop_listeners, when the stop or restart that followed it failed or did
+# not reach the broker: if the broker container with that ID still runs, open its listeners again (every enabled
+# listener that does not run), so that it keeps serving its clients, as it did before. Returns 0 when that broker no
+# longer runs or serves again, 1 when it still runs with a listener stopped. Under QL_DRY_RUN=1 app_stop_listeners
+# stopped nothing, so there is nothing to give back.
 app_listeners_back() {
   local id=${1:-} c=${2:-woow-emqx} out
+  [[ ${QL_DRY_RUN:-0} != 1 ]] || return 0
   [[ -n $id && $(app_broker_id "$c") == "$id" ]] || return 0
   if out=$(_app_emqx_eval "$c" "$EMQX_START_LISTENERS_EVAL") && [[ $out != *error* ]]; then
     ql_warn "$c was not stopped: it still runs, and its MQTT listeners are open again"

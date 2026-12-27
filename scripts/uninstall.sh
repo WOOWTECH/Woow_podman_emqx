@@ -30,19 +30,35 @@ while (($#)); do
 done
 ql_require_rootless
 ql_lock "$APP"
-# The installed unit can be older than the listener stop in its stop path (an uninstall from a newer checkout): the
-# listeners are stopped first, so no client logs in while the broker stops (under --dry-run this is only reported).
+# The installed unit can be older than the listener stop in its stop path (an uninstall from a newer checkout): when the
+# unit stop below stops this package's broker (app_unit_broker_id), its listeners are stopped first, so no client logs in
+# while it stops (under --dry-run this is only reported). Any other container named woow-emqx, for example a compose-era
+# broker on a host without these units, is left alone. If the broker still runs after the unit stop (the stop failed or
+# did not reach it), its listeners are opened again (app_listeners_back), so it keeps serving its clients.
+listeners_back() {
+  app_listeners_back "$1" \
+    || ql_die "woow-emqx still runs with MQTT listeners stopped: stop it, or open them with podman exec woow-emqx emqx ctl listeners start <id> (emqx ctl listeners lists them)"
+}
 if ((!purge)); then
-  app_stop_listeners
+  broker=$(app_unit_broker_id)
+  [[ -z $broker ]] || app_stop_listeners
   ql_uninstall_units "$APP"
+  listeners_back "$broker"
   exit 0
 fi
 
 app_confirm "$APP" "$yes" "--purge deletes the EMQX volumes, network, secrets and settings"
 if [[ ${QL_DRY_RUN:-0} != 1 ]]; then
   final=$(app_new_backup_dir final)
-  app_stop_listeners
+  broker=$(app_unit_broker_id)
+  [[ -z $broker ]] || app_stop_listeners
   systemctl --user stop emqx-ngrok.service emqx-entrance.service emqx.service >/dev/null 2>&1 || true
+  if [[ -n $broker && $(app_broker_id) == "$broker" ]]; then
+    # nothing is deleted while this package's broker still runs: it gets its listeners back, and the purge stops here
+    rmdir -- "$final" 2>/dev/null || true
+    listeners_back "$broker"
+    ql_die "emqx.service did not stop woow-emqx: it still runs and serves its clients, and nothing was purged"
+  fi
   if podman volume exists woow_emqx_data; then ql_backup_volume woow_emqx_data "$final" >/dev/null; fi
   app_backup_secrets "$final"
   if [[ -f $ENV_FILE ]]; then install -m 600 -- "$ENV_FILE" "$final/${ENV_FILE##*/}"; fi

@@ -12,11 +12,15 @@
 #     installed unit can be older than the unit's own listener stop): the cold backup that scripts/upgrade.sh --cold
 #     takes before it installs the new units, a cold restore, an uninstall, the rollback of scripts/upgrade.sh, the
 #     cutover and the rollback of scripts/migrate-legacy.sh; where the broker must go on serving after a failed stop or
-#     restart, app_listeners_back follows it.
+#     restart, app_listeners_back follows it;
+#   - scripts/uninstall.sh, run for real against the stand-ins: it stops the listeners only when its unit stop stops
+#     this package's broker (app_unit_broker_id), and gives them back when that broker still runs after the stop; a
+#     container named woow-emqx that no unit of this package runs (a compose-era broker) keeps its listeners, with or
+#     without --purge; --purge deletes nothing while this package's broker still runs.
 # The unit side (one ExecStop=, its place in the generated emqx.service, the time budget) is in tests/dryrun.local.sh.
 #
-# podman is a stand-in on PATH: no container is created and no unit is touched. Two tests wait for the time bound
-# (about 20 s and 25 s).
+# podman and systemctl are stand-ins on PATH: no container is created and no unit or user manager is touched. Two
+# tests wait for the time bound (about 20 s and 25 s).
 #
 #   tests/stop-listeners.sh [name-filter]
 # shellcheck source-path=SCRIPTDIR
@@ -33,9 +37,11 @@ die_t() { printf 'ASSERTION FAILED: %s\n' "$*" >&2; exit 1; }
 has() { [[ $1 == *"$2"* ]] || die_t "${3:-output} lacks [$2] in:"$'\n'"$1"; }
 hasnt() { [[ $1 != *"$2"* ]] || die_t "${3:-output} must not contain [$2] in:"$'\n'"$1"; }
 
-# write_podman_stub <dir>: STUB_RUNNING (true | false | none = no such container) and STUB_ID (default cid-1) answer
-# `podman container inspect`; STUB_EXEC (ok | partial | fail | hang | ignore-term) decides what `podman exec` does.
-# Every call is appended to $STUB_CALLS.
+# write_podman_stub <dir>: STUB_RUNNING (true | false | none = no such container), STUB_ID (default cid-1) and
+# STUB_LABEL (the container's PODMAN_SYSTEMD_UNIT label, default emqx.service; none = no label) answer `podman
+# container inspect`; once the systemctl stand-in carried out a stop ($STUB_CALLS.stopped), the container no longer
+# runs. STUB_EXEC (ok | partial | fail | hang | ignore-term) decides what `podman exec` does. `podman volume|network|
+# secret exists` find nothing. Every call is appended to $STUB_CALLS.
 write_podman_stub() {
   mkdir -p "$1"
   cat >"$1/podman" <<'PODMAN'
@@ -45,10 +51,14 @@ printf '%s\n' "$*" >>"$STUB_CALLS"
 case ${1:-} in
   container)
     [[ ${STUB_RUNNING:-true} == none ]] && { echo 'Error: no such container woow-emqx' >&2; exit 125; }
-    if [[ $* == *'.Id'* ]]; then
-      printf '%s %s\n' "${STUB_RUNNING:-true}" "${STUB_ID:-cid-1}"
+    running=${STUB_RUNNING:-true}
+    [[ ! -e $STUB_CALLS.stopped ]] || running=false
+    if [[ $* == *PODMAN_SYSTEMD_UNIT* ]]; then
+      if [[ ${STUB_LABEL:-emqx.service} == none ]]; then echo '<no value>'; else printf '%s\n' "${STUB_LABEL:-emqx.service}"; fi
+    elif [[ $* == *'.Id'* ]]; then
+      printf '%s %s\n' "$running" "${STUB_ID:-cid-1}"
     else
-      printf '%s\n' "${STUB_RUNNING:-true}"
+      printf '%s\n' "$running"
     fi ;;
   exec)
     case ${STUB_EXEC:-ok} in
@@ -58,9 +68,41 @@ case ${1:-} in
       hang) exec sleep 300 ;;
       ignore-term) trap '' TERM; sleep 300 ;;
     esac ;;
+  volume | network | secret) exit 1 ;;
 esac
 PODMAN
   chmod +x "$1/podman"
+}
+
+# write_systemctl_stub <dir>: a stand-in for `systemctl --user` (no user manager is ever reached). STUB_UNIT_ACTIVE
+# (active | inactive) answers is-active; show -p LoadState says loaded while the unit's Quadlet file is installed in
+# $HOME/.config/containers/systemd; STUB_STOP (ok | fail | noop) decides what a stop does: ok stops the broker
+# container (see write_podman_stub), fail exits 1 and leaves it running, noop exits 0 and leaves it running. Every call
+# is appended to $STUB_CALLS.
+write_systemctl_stub() {
+  mkdir -p "$1"
+  cat >"$1/systemctl" <<'SYSTEMCTL'
+#!/usr/bin/env bash
+set -u
+printf 'systemctl %s\n' "$*" >>"$STUB_CALLS"
+[[ ${1:-} == --user ]] || { echo "stand-in: systemctl without --user: $*" >&2; exit 99; }
+shift
+case ${1:-} in
+  is-active) [[ ${STUB_UNIT_ACTIVE:-active} == active ]]; exit ;;
+  show)
+    unit=${!#}
+    if [[ -f $HOME/.config/containers/systemd/${unit%.service}.container ]]; then echo loaded; else echo not-found; fi
+    exit 0 ;;
+  stop)
+    case ${STUB_STOP:-ok} in
+      ok) : >"$STUB_CALLS.stopped" ;;
+      fail) echo "Job for ${!#} failed." >&2; exit 1 ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+SYSTEMCTL
+  chmod +x "$1/systemctl"
 }
 
 # helper <shell code>: run the code after sourcing scripts/common.sh the way the scripts source it, under set -euo
@@ -79,6 +121,30 @@ helper() {
   ) 2>&1
 }
 call_helper() { helper app_stop_listeners; }
+
+# installed_units: what an install leaves for scripts/uninstall.sh: emqx.container in the Quadlet directory and in this
+# package's manifest
+installed_units() {
+  local q=$HOME/.config/containers/systemd s=$HOME/.local/state/woow-quadlet/emqx
+  mkdir -p "$q" "$s"
+  printf '[Container]\nContainerName=woow-emqx\n' >"$q/emqx.container"
+  sha256sum "$q/emqx.container" >"$s/manifest"
+}
+# uninstall [options]: the real scripts/uninstall.sh against the stand-ins; prints its log, then "rc=<n>"
+uninstall() { local rc=0; "$REPO/scripts/uninstall.sh" "$@" 2>&1 || rc=$?; echo "rc=$rc"; }
+stop_eval_calls() { grep -cF "exec woow-emqx /opt/emqx/bin/emqx eval $(unit_eval)" "$STUB_CALLS" || true; }
+start_eval_calls() { grep -cF "exec woow-emqx /opt/emqx/bin/emqx eval $(start_eval)" "$STUB_CALLS" || true; }
+# line_in_calls <fixed string>: the number of the first line of $STUB_CALLS that holds it (empty when none)
+line_in_calls() { grep -nF -- "$1" "$STUB_CALLS" | head -n 1 | cut -d: -f1; }
+# ordered <n>...: every argument is a number, each one smaller than the next
+ordered() {
+  local p=0 n
+  for n; do
+    [[ $n =~ ^[0-9]+$ ]] || return 1
+    ((p < n)) || return 1
+    p=$n
+  done
+}
 
 unit_eval() { sed -nE 's|^ExecStop=-/usr/bin/timeout --kill-after=5 20 /usr/bin/podman exec woow-emqx /opt/emqx/bin/emqx eval "(.*)"$|\1|p' "$REPO/quadlet/emqx.container"; }
 start_eval() { (. "$REPO/scripts/common.sh"; printf '%s' "$EMQX_START_LISTENERS_EVAL"); }
@@ -241,6 +307,40 @@ t_listeners_back_leaves_a_stopped_or_replaced_broker_alone() {
   done
 }
 
+# Under QL_DRY_RUN=1 app_stop_listeners stops nothing, so app_listeners_back gives nothing back (no podman exec).
+t_listeners_back_gives_nothing_back_under_a_dry_run() {
+  export STUB_RUNNING=true STUB_ID=cid-1 STUB_EXEC=ok QL_DRY_RUN=1
+  OUT=$(helper 'app_listeners_back cid-1')
+  [[ $OUT == 'after rc=0' ]] || die_t "unexpected output:"$'\n'"$OUT"
+  [[ -z $(execs) ]] || die_t "podman exec was called under QL_DRY_RUN=1"
+}
+
+# app_unit_broker_id: the running woow-emqx only when this package's emqx.service runs it (installed by this package,
+# active, the container carries its PODMAN_SYSTEMD_UNIT label); never fatal, no podman exec.
+# shellcheck disable=SC2016 # code for helper, expanded there
+t_the_unit_broker_is_only_a_broker_that_this_packages_active_unit_runs() {
+  installed_units
+  export STUB_RUNNING=true STUB_ID=cid-9 STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active
+  OUT=$(helper 'printf "id=[%s]\n" "$(app_unit_broker_id)"')
+  has "$OUT" 'id=[cid-9]'
+  local case_
+  # another unit's label, no label, the unit not active, the container stopped or missing
+  for case_ in 'true other.service active' 'true none active' 'true emqx.service inactive' \
+    'false emqx.service active' 'none emqx.service active'; do
+    read -r STUB_RUNNING STUB_LABEL STUB_UNIT_ACTIVE <<<"$case_"
+    export STUB_RUNNING STUB_LABEL STUB_UNIT_ACTIVE
+    OUT=$(helper 'printf "id=[%s]\n" "$(app_unit_broker_id)"')
+    has "$OUT" 'id=[]' "[$case_]"
+    has "$OUT" 'after rc=0' "[$case_]"
+  done
+  # this package's units are not installed (no manifest entry for emqx.container)
+  rm -f -- "$HOME/.local/state/woow-quadlet/emqx/manifest"
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active
+  OUT=$(helper 'printf "id=[%s]\n" "$(app_unit_broker_id)"')
+  has "$OUT" 'id=[]' 'no manifest'
+  [[ -z $(execs) ]] || die_t "podman exec was called"
+}
+
 # ---- the scripts --------------------------------------------------------------------------------
 
 # Every place where a package script stops or restarts the broker calls app_stop_listeners shortly before. The one
@@ -285,17 +385,136 @@ t_the_cold_restore_stops_the_listeners_before_it_stops_the_broker() {
     'if ! systemctl --user stop emqx.service; then' 'app_listeners_back "$broker" || true' 'ql_backup_volume woow_emqx_data "$pre"'
 }
 
-# scripts/uninstall.sh: before the units are removed, and with --purge only after the confirmation.
+# scripts/uninstall.sh: the listener stop only for this package's broker and right before the unit stop, the listeners
+# back after it; with --purge only after the confirmation, and nothing deleted while that broker still runs.
 # shellcheck disable=SC2016 # literal code
 t_uninstall_stops_the_listeners_first_and_purge_only_after_the_confirmation() {
-  in_order scripts/uninstall.sh 'if ((!purge)); then' 'app_stop_listeners' 'ql_uninstall_units "$APP"' \
-    'app_confirm "$APP"' 'if [[ ${QL_DRY_RUN:-0} != 1 ]]; then'
-  local confirm stop2 sysstop
+  in_order scripts/uninstall.sh 'if ((!purge)); then' 'broker=$(app_unit_broker_id)' '[[ -z $broker ]] || app_stop_listeners' \
+    'ql_uninstall_units "$APP"' 'listeners_back "$broker"' 'app_confirm "$APP"' 'if [[ ${QL_DRY_RUN:-0} != 1 ]]; then'
+  local confirm stop2 sysstop back2 die2 backup
   confirm=$(line_of scripts/uninstall.sh 'app_confirm "$APP"')
-  stop2=$(line_of scripts/uninstall.sh 'app_stop_listeners' 2)
+  stop2=$(line_of scripts/uninstall.sh '[[ -z $broker ]] || app_stop_listeners' 2)
   sysstop=$(line_of scripts/uninstall.sh 'systemctl --user stop emqx-ngrok.service emqx-entrance.service emqx.service')
-  [[ -n $stop2 && -n $sysstop ]] || die_t "uninstall.sh: the --purge stop or its listener stop is missing"
-  ((confirm < stop2 && stop2 < sysstop)) || die_t "uninstall.sh --purge order: confirm line $confirm, listener stop line $stop2, stop line $sysstop"
+  back2=$(line_of scripts/uninstall.sh 'listeners_back "$broker"' 2)
+  die2=$(line_of scripts/uninstall.sh 'nothing was purged')
+  backup=$(line_of scripts/uninstall.sh 'ql_backup_volume woow_emqx_data "$final"')
+  [[ -n $stop2 && -n $sysstop && -n $back2 && -n $die2 && -n $backup ]] \
+    || die_t "uninstall.sh: the --purge stop, its listener stop, the listeners back or the stop before the deletions is missing"
+  ((confirm < stop2 && stop2 < sysstop && sysstop < back2 && back2 < die2 && die2 < backup)) \
+    || die_t "uninstall.sh --purge order: confirm $confirm, listener stop $stop2, stop $sysstop, listeners back $back2, stop before deleting $die2, final backup $backup"
+  [[ $(grep 'app_stop_listeners' "$REPO/scripts/uninstall.sh" | grep -vcF '[[ -z $broker ]] || app_stop_listeners') == 0 ]] \
+    || die_t "uninstall.sh calls app_stop_listeners without the app_unit_broker_id guard"
+}
+
+# The regression of the first version: uninstall.sh stopped the listeners of any running container named woow-emqx and
+# never gave them back. A compose-era broker of that name on a host without these units (no manifest, no Quadlet
+# label, emqx.service not loaded), a Quadlet-labelled container without this package's manifest, and a container that
+# outlived its unit (installed, not active) keep their listeners: no podman exec at all, with or without --purge.
+t_uninstall_leaves_the_listeners_of_a_broker_that_its_unit_stop_does_not_stop_alone() {
+  export STUB_RUNNING=true STUB_LABEL=none STUB_UNIT_ACTIVE=inactive STUB_STOP=noop STUB_EXEC=ok
+  local args
+  for args in '' '--purge --yes' '--dry-run'; do
+    : >"$STUB_CALLS"
+    # shellcheck disable=SC2086 # the options are split on purpose
+    OUT=$(uninstall $args)
+    has "$OUT" 'rc=0' "uninstall.sh $args"
+    hasnt "$OUT" 'MQTT listeners' "uninstall.sh $args"
+    [[ -z $(execs) ]] || die_t "uninstall.sh $args: podman exec was called:"$'\n'"$(execs)"
+  done
+  export STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active
+  : >"$STUB_CALLS"
+  OUT=$(uninstall)
+  has "$OUT" 'rc=0' 'no manifest'
+  [[ -z $(execs) ]] || die_t "no manifest: podman exec was called:"$'\n'"$(execs)"
+  installed_units
+  export STUB_UNIT_ACTIVE=inactive
+  : >"$STUB_CALLS"
+  OUT=$(uninstall)
+  has "$OUT" 'rc=0' 'unit not active'
+  [[ -z $(execs) ]] || die_t "unit not active: podman exec was called:"$'\n'"$(execs)"
+}
+
+# This package's broker (its active unit runs it): the listeners are stopped once, right before the unit stop, and not
+# opened again when the stop worked.
+t_uninstall_stops_the_listeners_of_this_packages_broker_right_before_its_unit_stop() {
+  installed_units
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=ok STUB_EXEC=ok
+  OUT=$(uninstall)
+  has "$OUT" 'rc=0'
+  has "$OUT" 'uninstall.sh: stopped the MQTT listeners of woow-emqx first'
+  hasnt "$OUT" 'open again'
+  [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 0 ]] || die_t "listener calls:"$'\n'"$(execs)"
+  local s u
+  s=$(line_in_calls "eval $(unit_eval)") u=$(line_in_calls 'systemctl --user stop emqx.service')
+  ordered "$s" "$u" || die_t "listener stop (call $s) before the unit stop (call $u):"$'\n'"$(cat "$STUB_CALLS")"
+  [[ ! -e $HOME/.config/containers/systemd/emqx.container ]] || die_t "the unit file is still installed"
+}
+
+# The unit stop fails or does not reach the broker: the broker that still runs gets its listeners back; a listener that
+# cannot be opened again fails the script with a message.
+t_uninstall_gives_the_listeners_back_when_the_unit_stop_leaves_the_broker_running() {
+  local mode s u b
+  for mode in fail noop; do
+    installed_units
+    : >"$STUB_CALLS"
+    export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=$mode STUB_EXEC=ok
+    OUT=$(uninstall)
+    has "$OUT" 'rc=0' "STUB_STOP=$mode"
+    has "$OUT" 'stopped the MQTT listeners of woow-emqx first' "STUB_STOP=$mode"
+    has "$OUT" 'uninstall.sh: WARNING: woow-emqx was not stopped: it still runs, and its MQTT listeners are open again' "STUB_STOP=$mode"
+    [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 1 ]] || die_t "STUB_STOP=$mode: listener calls:"$'\n'"$(execs)"
+    s=$(line_in_calls "eval $(unit_eval)") u=$(line_in_calls 'systemctl --user stop emqx.service') b=$(line_in_calls "eval $(start_eval)")
+    ordered "$s" "$u" "$b" || die_t "STUB_STOP=$mode: order stop $s, unit stop $u, back $b"
+  done
+  installed_units
+  : >"$STUB_CALLS"
+  export STUB_STOP=fail STUB_EXEC=partial
+  OUT=$(uninstall)
+  has "$OUT" 'rc=1'
+  has "$OUT" 'uninstall.sh: ERROR: woow-emqx still runs with MQTT listeners stopped'
+}
+
+# --dry-run with this package's broker: it only reports the listener stop; nothing is called or stopped.
+t_uninstall_dry_run_only_reports_the_listener_stop() {
+  installed_units
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=ok STUB_EXEC=ok
+  OUT=$(uninstall --dry-run)
+  has "$OUT" 'rc=0'
+  has "$OUT" 'uninstall.sh: [dry-run] would stop the MQTT listeners of woow-emqx first'
+  [[ -z $(execs) ]] || die_t "podman exec was called under --dry-run:"$'\n'"$(execs)"
+  ! grep -q '^systemctl --user stop' "$STUB_CALLS" || die_t "a unit was stopped under --dry-run"
+}
+
+# --purge with this package's broker: the listeners are stopped right before the stop of the units, after the
+# confirmation; the purge goes on when the broker stopped.
+t_uninstall_purge_stops_the_listeners_of_this_packages_broker_right_before_the_stop() {
+  installed_units
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=ok STUB_EXEC=ok
+  OUT=$(uninstall --purge --yes)
+  has "$OUT" 'rc=0'
+  has "$OUT" 'stopped the MQTT listeners of woow-emqx first'
+  has "$OUT" 'final backup:'
+  [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 0 ]] || die_t "listener calls:"$'\n'"$(execs)"
+  local s u
+  s=$(line_in_calls "eval $(unit_eval)") u=$(line_in_calls 'systemctl --user stop emqx-ngrok.service emqx-entrance.service emqx.service')
+  ordered "$s" "$u" || die_t "listener stop (call $s) before the stop (call $u)"
+}
+
+# --purge when the stop leaves this package's broker running: it gets its listeners back, and nothing is deleted (the
+# units, the settings and no final backup directory are left behind).
+t_uninstall_purge_deletes_nothing_while_this_packages_broker_still_runs() {
+  installed_units
+  mkdir -p "$HOME/.config/emqx"
+  : >"$HOME/.config/emqx/emqx.env"
+  export STUB_RUNNING=true STUB_LABEL=emqx.service STUB_UNIT_ACTIVE=active STUB_STOP=fail STUB_EXEC=ok
+  OUT=$(uninstall --purge --yes)
+  has "$OUT" 'rc=1'
+  has "$OUT" 'woow-emqx was not stopped: it still runs, and its MQTT listeners are open again'
+  has "$OUT" 'uninstall.sh: ERROR: emqx.service did not stop woow-emqx: it still runs and serves its clients, and nothing was purged'
+  [[ $(stop_eval_calls) == 1 && $(start_eval_calls) == 1 ]] || die_t "listener calls:"$'\n'"$(execs)"
+  [[ -f $HOME/.config/containers/systemd/emqx.container && -f $HOME/.config/emqx/emqx.env ]] || die_t "something was deleted"
+  [[ -z $(ls -A "$HOME/.local/share/woow-backups/emqx" 2>/dev/null) ]] \
+    || die_t "a final backup directory was left: $(ls -A "$HOME/.local/share/woow-backups/emqx")"
 }
 
 # scripts/migrate-legacy.sh: the cutover stops the legacy broker's listeners before podman stop (no unit does it for
@@ -315,12 +534,14 @@ run() {
   (
     set -euo pipefail
     T=$ROOT/$t
-    mkdir -p "$T/home" "$T/bin"
+    mkdir -p "$T/home" "$T/bin" "$T/run"
     write_podman_stub "$T/bin"
-    export HOME=$T/home STUB_CALLS=$T/calls
+    write_systemctl_stub "$T/bin"
+    export HOME=$T/home STUB_CALLS=$T/calls XDG_RUNTIME_DIR=$T/run
     : >"$STUB_CALLS"
     export PATH="$T/bin:$PATH"
-    unset STUB_RUNNING STUB_EXEC STUB_ID QL_DRY_RUN
+    unset STUB_RUNNING STUB_EXEC STUB_ID STUB_LABEL STUB_UNIT_ACTIVE STUB_STOP QL_DRY_RUN QL_LOG_PREFIX QL_STATE_ROOT \
+      QL_CONFIG_ROOT QL_SYSTEMD_USER_DIR QL_QUADLET_DIR
     "$t"
   ) >"$log" 2>&1
   rc=$?

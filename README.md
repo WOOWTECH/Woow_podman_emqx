@@ -299,6 +299,12 @@ scripts/uninstall.sh --purge         # also delete volumes, network, secrets and
 `--purge` is the only command that deletes data, and it takes a final backup of the data volume and
 the env file first. Images and backups are never deleted.
 
+`uninstall.sh` stops the MQTT listeners first only when its unit stop stops this package's broker:
+the units were installed by this package, `emqx.service` is active and runs the `woow-emqx`
+container. Another container named `woow-emqx`, for example a compose-era broker on a host without
+these units, keeps its listeners. When this package's broker still runs after the unit stop, it gets
+its listeners back, and `--purge` stops before it deletes anything.
+
 ## Migrating an existing compose deployment
 
 `scripts/migrate-legacy.sh` does this end to end, with a rollback. The Quadlet units already carry
