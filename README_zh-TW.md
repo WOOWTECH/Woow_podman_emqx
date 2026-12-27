@@ -224,7 +224,8 @@ scripts/upgrade.sh            # 跨 EMQX 大版本升級前請加 --cold
 
 `upgrade.sh` 會：
 
-1. 先備份。
+1. 先備份。加上 `--cold` 時會先拉新映像，broker 從冷備份停下後一直保持停止，直到第 3 步以新單元啟動它
+   （中間不會以舊單元啟動）。
 2. 保存目前已安裝的單元。
 3. 執行 `install.sh`（在動任何單元前先拉新映像）。
 4. 執行 smoke 測試。
@@ -248,11 +249,16 @@ broker 每次啟動，都要等帳號驗證與授權準備好之後才打開 MQT
 比帳號驗證就緒早不到一秒，這段時間內任何登入都會被接受，包括密碼錯誤與完全沒有帳密的登入。單元讓 broker
 開機時不打開監聽器（`quadlet/emqx.container` 的 `ERL_AFLAGS=-emqx boot_modules [broker]`，env 檔與設定頁
 都改不了），再由 `ExecStartPost=` 執行 `config/listener-gate.sh`（安裝為 `~/.config/emqx/listener-gate.sh`）：
-它等到 EMQX 的應用程式全部啟動、帳號驗證與授權都初始化完成，才打開所有啟用的監聽器，並確認它們都在執行。
+它等到 EMQX 的應用程式全部啟動、帳號驗證與授權都已就位，並從執行中的 broker 確認它開機時沒有打開監聽器，
+才打開所有啟用的監聽器，並確認它們都在執行。若完全沒有設定 MQTT 帳號驗證器（EMQX 會讓任何客戶端登入），
+它會讓監聽器保持關閉，在日誌說明一次原因，等加上驗證器（例如在 Dashboard 上）後立刻打開。
 經由 `systemctl --user`、`install.sh`、`upgrade.sh` 或設定頁的啟動與重啟，會在監聽器打開後才返回；Dashboard
 與健康檢查不必等它。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器、停止
-broker 容器，並讓這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
-systemd 會再啟動 broker（`Restart=always`）。等映像本身在節點就緒前拒絕連線
+broker 容器（若 30 秒內停不下來而被 podman 強制結束，也會如實說明），並讓這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
+systemd 會再啟動 broker（`Restart=always`）。若在關卡還在等待時（單元仍是 "activating"）停止或重啟 broker，
+systemd 會跳過 `ExecStop=`（它只對已啟動完成的服務執行 `ExecStop=`）：它送出 SIGTERM（EMQX 不會因此停止），
+`TimeoutStopSec=60` 後強制結束 broker，再由 Quadlet 移除容器。這樣的停止約需一分鐘，EMQX 也不會走自己的
+關閉流程；此時監聽器仍是關閉的，所以 broker 停下期間沒有客戶端能登入。等映像本身在節點就緒前拒絕連線
 （[emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356)、
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)），就可以拿掉這道關卡。
 

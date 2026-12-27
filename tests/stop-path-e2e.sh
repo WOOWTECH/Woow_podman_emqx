@@ -22,13 +22,18 @@
 #   upgrade-restart-refused   upgrade.sh of this checkout while systemd refuses every restart: the rollback cannot
 #                             restart the broker either, so the broker that still runs must get its listeners back
 #   upgrade <label> [cold]    upgrade.sh of this checkout (with --cold: the cold backup stops the broker under the unit
-#                             that runs); it must succeed
+#                             that runs and leaves it stopped, and the broker starts again only under the new unit,
+#                             through the start gate); it must succeed
 #   frozen-restart            restart while the broker does not answer: the listener stop fails, the stop must not hang
 #   settings-apply            a runtime setting changed through scripts/settings.py (what the Cockpit page runs) and
 #                             back: each run restarts the broker through the start gate and succeeds
 #   gate-fails                the start gate cannot open the listeners in time (a drop-in sets its bound to 1 s): the
 #                             start fails visibly, the listeners stay closed, systemd starts it again; without the
 #                             drop-in the next restart opens them
+#   stop-while-activating     a stop while emqx.service is still activating (a drop-in holds it in ExecStartPost=
+#                             before the start gate): systemd skips ExecStop=; recorded how long the stop takes; no
+#                             login that must fail accepted, no password in the journal, the container removed; then
+#                             a start through the gate
 #   uninstall-unit            uninstall.sh of this checkout while the package broker runs under emqx.service: it stops
 #                             the listeners first, and the unit stop stops the broker
 #   uninstall-foreign         a container named woow-emqx that no unit runs (a compose-era broker on a host without
@@ -59,6 +64,7 @@ UNIT_FILE=$QDIR/emqx.container
 LISTENER_STOP='emqx_listeners:stop_listener'
 GATE_LINE='ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh'
 GATE_DROPIN=$HOME/.config/systemd/user/emqx.service.d/e2e-gate-fails.conf
+SLOW_DROPIN=$HOME/.config/systemd/user/emqx.service.d/e2e-stop-while-activating.conf
 SESSION_ID=e2e-session-0
 
 py() { python3 "$HERE/stop_path_e2e.py" "$@"; }
@@ -250,6 +256,23 @@ count() { # count <label> [since]
     --status "$STATUS"
 }
 expect() { py expect --file "$RES/counts.jsonl" "$@"; } # expect --label L --key K --op OP --value N
+# gate_idle <label>: in that count the start gate neither opened the listeners nor failed
+gate_idle() {
+  expect --label "$1" --key gate_opens --op eq --value 0 && expect --label "$1" --key gate_errors --op eq --value 0
+}
+# unit_state: emqx.service's ActiveState/SubState, e.g. activating/start-post
+unit_state() {
+  printf '%s/%s' "$(systemctl --user show -p ActiveState --value emqx.service)" \
+    "$(systemctl --user show -p SubState --value emqx.service)"
+}
+is_state() { local s; s=$(unit_state); echo "emqx.service: $s"; [[ $s == "$1" ]]; }
+# broker_running: the container woow-emqx runs
+broker_running() {
+  local s
+  s=$(podman container inspect --format '{{.State.Running}}' woow-emqx 2>&1)
+  echo "woow-emqx running: $s"
+  [[ $s == true ]]
+}
 
 # shellcheck disable=SC2016 # dpkg-query format
 phase_prep() {
@@ -565,6 +588,8 @@ phase_upgrade() {
   if [[ $mode == cold ]]; then
     check "upgrade-$label" 'the cold backup stopped the MQTT listeners before it stopped the broker' \
       log_has "$RES/upgrade-$label.log" 'backup.sh: stopped the MQTT listeners of woow-emqx first'
+    check "upgrade-$label" 'the cold backup left the broker stopped for the new unit (no start under the unit of the state before)' \
+      log_has "$RES/upgrade-$label.log" 'stopped (--leave-stopped): the caller starts them again'
     data=$(sed -n 's/^upgrade.sh: pre-upgrade data backup: //p' "$RES/upgrade-$label.log" | tail -n 1)
     check "upgrade-$label" 'the cold backup holds a copy of the data volume' bash -c \
       "test -n '$data' && ls '$data'/woow_emqx_data-*.tar"
@@ -589,15 +614,11 @@ phase_upgrade() {
     check "upgrade-$label" 'the upgraded unit opened the listeners through the start gate' \
       expect --label "upgrade-$label" --key gate_opens --op eq --value 1
   fi
-  if [[ $mode == cold ]]; then
-    check "upgrade-$label" 'only the cold backup'"'"'s start under the unit of the state before opened them while booting' \
-      expect --label "upgrade-$label" --key starts --op le --value 1
-  else
-    check "upgrade-$label" 'no MQTT listener opened while the broker booted' \
-      expect --label "upgrade-$label" --key starts --op eq --value 0
-    check "upgrade-$label" 'no login with a wrong password or without credentials accepted since this upgrade started' \
-      expect --label "upgrade-$label" --key probe_accepted_total --op eq --value 0
-  fi
+  check "upgrade-$label" 'no MQTT listener opened while the broker booted' \
+    expect --label "upgrade-$label" --key starts --op eq --value 0
+  check "upgrade-$label" 'no login with a wrong password or without credentials accepted since this upgrade started' \
+    expect --label "upgrade-$label" --key probe_accepted_total --op eq --value 0
+  py rec --res "$RES" --phase info --name "upgrade-$label ($mode): the longest gap between two logins of the package clients: $(py gap --file "$STATUS" --from "$t" --to "$(now)") s" --rc 0
   check "upgrade-$label" 'no login that must fail was accepted outside a start of the state before' \
     expect --label "upgrade-$label" --key probe_accepted_elsewhere --op eq --value 0
   check "upgrade-$label" 'the start gate did not fail' expect --label "upgrade-$label" --key gate_errors --op eq --value 0
@@ -726,8 +747,9 @@ phase_gate_fails() {
   journalctl --user -u emqx.service --since "@${t0%.*}" -o cat --no-pager 2>/dev/null | grep -E '^listener-gate: ' \
     >"$RES/gate-fails-gate.log" || true
   tail -n 5 "$RES/gate-fails-gate.log"
-  check gate-fails 'the gate stopped the broker container itself (podman stop)' \
-    log_has "$RES/gate-fails-gate.log" 'listener-gate: stopped woow-emqx (podman stop), so that systemd can start it again'
+  check gate-fails 'the gate stopped the broker container itself (podman stop; a kill after its 30 s is said as such)' \
+    grep -E '^listener-gate: (stopped woow-emqx \(podman stop, [0-9.]+ s\), so that systemd can start it again|killed woow-emqx: it did not stop within podman stop.s 30 s, so podman sent SIGKILL after [0-9.]+ s)' \
+    "$RES/gate-fails-gate.log"
   say 'without the drop-in the next restart opens the listeners'
   rm -f "$GATE_DROPIN"
   systemctl --user daemon-reload
@@ -746,6 +768,71 @@ phase_gate_fails() {
   check gate-fails 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
   check gate-fails 'the retained message is intact' retained_intact
   gate gate-fails
+}
+
+# stop-while-activating: a stop that arrives while emqx.service is still activating, its ExecStartPost= running (here a
+# drop-in sleeps 40 s before the start gate, so that the stop lands there for sure; the start gate's own wait is the
+# same state). systemd skips ExecStop= then (the unit's listener stop and Quadlet's podman rm) and goes straight to
+# SIGTERM (KillMode=mixed: the start-post process and conmon, which does not stop EMQX), SIGKILL after
+# TimeoutStopSec=60, then Quadlet's ExecStopPost= podman rm. The MQTT listeners are still closed: no login that must
+# fail is accepted, no password reaches the journal. Recorded: how long the stop took, the unit's state afterwards.
+phase_stop_while_activating() {
+  local tr t0 t1 rc=0 acc0 st='' i took after
+  say 'a stop while emqx.service is still activating (a drop-in holds it in ExecStartPost= before the start gate)'
+  mkdir -p "$(dirname "$SLOW_DROPIN")"
+  printf '[Service]\nExecStartPost=\nExecStartPost=/usr/bin/sleep 40\nExecStartPost=/usr/bin/bash %%h/.config/emqx/listener-gate.sh\n' \
+    >"$SLOW_DROPIN"
+  systemctl --user daemon-reload
+  acc0=$(accepted_now)
+  tr=$(now)
+  systemctl --user restart --no-block emqx.service
+  for i in $(seq 1 120); do
+    st=$(unit_state)
+    [[ $st != activating/start-post ]] || break
+    sleep 0.5
+  done
+  # the broker boots while the drop-in's sleep runs: let its applications come up before the stop
+  sleep 15
+  check stop-while-activating 'the unit is still activating (start-post) when the stop comes' is_state activating/start-post
+  check stop-while-activating 'the broker container runs (booted, its MQTT listeners closed)' broker_running
+  t0=$(now)
+  timeout 240 systemctl --user stop emqx.service >"$RES/stop-while-activating.log" 2>&1 || rc=$?
+  t1=$(now)
+  took=$(elapsed "$t0" "$t1")
+  after="$(unit_state), result $(systemctl --user show -p Result --value emqx.service)"
+  check stop-while-activating "systemctl --user stop returned (rc $rc after $took s; the unit then: $after)" test "$rc" = 0
+  py rec --res "$RES" --phase info --name "stop while activating: the stop took $took s (TimeoutStopSec=60); the unit then: $after" --rc 0
+  check stop-while-activating 'the broker container is gone (ExecStopPost=)' broker_gone
+  sleep 2
+  count stop-while-activating-held "$tr"
+  count stop-while-activating "$t0" >/dev/null
+  check stop-while-activating 'ExecStop= did not run: no listener stop of the unit in this stop' \
+    expect --label stop-while-activating --key listener_stops_by_the_unit --op eq --value 0
+  check stop-while-activating 'no MQTT listener started in the held start or the stop' \
+    expect --label stop-while-activating-held --key mqtt_listener_starts --op eq --value 0
+  check stop-while-activating 'the start gate neither opened nor failed (it never ran)' gate_idle stop-while-activating-held
+  check stop-while-activating 'no journal entry holds the MQTT password' \
+    expect --label stop-while-activating-held --key journal_mqtt-password --op eq --value 0
+  check stop-while-activating 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
+  say 'without the drop-in the next start opens the listeners through the gate'
+  rm -f "$SLOW_DROPIN"
+  systemctl --user daemon-reload
+  systemctl --user reset-failed emqx.service >/dev/null 2>&1 || true
+  t0=$(now)
+  acc0=$(accepted_now)
+  rc=0
+  timeout 300 systemctl --user start emqx.service emqx-entrance.service || rc=$?
+  t1=$(now)
+  check stop-while-activating "without the drop-in: systemctl --user start succeeded ($(elapsed "$t0" "$t1") s)" test "$rc" = 0
+  check stop-while-activating 'the broker is healthy' wait_healthy 120
+  check stop-while-activating 'all 8 package clients log in again' wait_clients_back "$t0" 90
+  sleep 2
+  count stop-while-activating-recovered "$t0" >/dev/null
+  check stop-while-activating 'the start gate opened the listeners' \
+    expect --label stop-while-activating-recovered --key gate_opens --op eq --value 1
+  check stop-while-activating 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
+  check stop-while-activating 'the retained message is intact' retained_intact
+  gate stop-while-activating
 }
 
 # uninstall-unit: uninstall.sh of this checkout while the package broker runs under emqx.service and the clients
@@ -918,6 +1005,7 @@ main() {
     frozen-restart) phase_frozen_restart ;;
     settings-apply) phase_settings_apply ;;
     gate-fails) phase_gate_fails ;;
+    stop-while-activating) phase_stop_while_activating ;;
     uninstall-unit) phase_uninstall_unit ;;
     uninstall-foreign) phase_uninstall_foreign ;;
     baseline-upgrade) phase_baseline_upgrade ;;

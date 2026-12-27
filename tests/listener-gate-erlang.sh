@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 # tests/listener-gate-erlang.sh: the Erlang call that config/listener-gate.sh hands to emqx eval, on a plain Erlang VM
-# with stand-ins for EMQX: the modules emqx_hooks and emqx_listeners, the applications emqx and emqx_machine. Needs erl
-# and erlc (CI installs erlang-base from the Ubuntu archive). Each case starts a VM, reads the call from the script,
-# parses and evaluates it the way emqx eval does (erl_scan, erl_parse, erl_eval) and checks the answer, the emqx
-# application's boot_modules afterwards and how often emqx_listeners:start/0 ran:
-#   open                    ready: the listeners open, boot_modules is back to EMQX's default, one start
-#   open_no_authenticator   an empty authentication chain (no authenticate hook at all) is ready too
-#   waiting_machine         emqx_machine not started yet (applications still booting): waiting, nothing opened
-#   waiting_authn           authentication not initialized (its authenticate_deny hook): waiting, nothing opened
-#   waiting_authz           authorization not initialized (authorize_deny): waiting, nothing opened
-#   waiting_hooks_crash     the hooks cannot be read yet: waiting, nothing opened, no exception
-#   failed_start            a listener does not start (emqx_listeners:start/0 raises): failed, with the reason
-#   failed_closed           start returns, but an enabled listener still does not run: failed, naming it
-#   ungated                 a VM started without the boot setting: ungated, nothing opened
-# The four waiting cases take 30 s each: the call waits that long inside the broker before it answers.
+# with stand-ins for EMQX: the modules emqx_hooks and emqx_listeners, the table emqx_authn_chains, the applications
+# emqx and emqx_machine. Needs erl and erlc (CI installs erlang-base from the Ubuntu archive). Each case starts a VM,
+# reads the call from the script, parses and evaluates it the way emqx eval does (erl_scan, erl_parse, erl_eval) and
+# checks the answer, the emqx application's boot_modules afterwards and how often emqx_listeners:start/0 ran:
+#   open                      ready: the listeners open, boot_modules is back to EMQX's default, one start
+#   waiting_machine           emqx_machine not started yet (applications still booting): waiting, nothing opened
+#   waiting_authn             authentication not initialized (its authenticate_deny hook): waiting, nothing opened
+#   waiting_authn_gap         the deny hook gone but the authenticate hook not there yet, with an authenticator
+#                             configured (what 5.8.9 goes through between the two): waiting, nothing opened
+#   waiting_no_authenticator  no authenticate hook because no authenticator is configured (EMQX would let every
+#                             client in): waiting with that reason, nothing opened
+#   waiting_authz             authorization not initialized (authorize_deny): waiting, nothing opened
+#   waiting_hooks_crash       the hooks cannot be read yet: waiting (unreadable), nothing opened, no exception
+#   failed_start              a listener does not start (emqx_listeners:start/0 raises): failed, with the reason
+#   failed_closed             start returns, but an enabled listener still does not run: failed, naming it
+#   ungated                   a VM started without the boot setting: ungated, nothing opened
+#   ungated_env               the command line has the boot setting, but the effective boot_modules opens the
+#                             listeners (what a later -emqx boot_modules flag makes of it): ungated, nothing opened
+#   ungated_running           the boot setting is right, but a listener runs before the gate opened it: ungated,
+#                             nothing opened, boot_modules left alone
+#   open_again                a call that repeats one that already opened (its answer was lost; the gate's mark is
+#                             there, boot_modules unset, the listeners run): open again
+#   double_flag               the real command line with two -emqx boot_modules flags, [broker] then
+#                             [broker,listeners]: the answer follows whichever the VM made effective (it says which)
+# The six waiting cases take 30 s each: the call waits that long inside the broker before it answers.
 # It also parses the other calls the package hands to emqx eval: the unit's listener stop, scripts/common.sh's
 # listener stop and start, and the listener check of tests/stop-path-e2e.sh.
 # shellcheck source-path=SCRIPTDIR
@@ -87,27 +98,62 @@ main() ->
 hooks(Authn, Authz) ->
     persistent_term:put(stub_hooks, #{'client.authenticate' => Authn, 'client.authorize' => Authz}).
 
+%% chains(N): the authentication table with N chains that hold an authenticator (EMQX deletes a chain that has none)
+chains(N) ->
+    emqx_authn_chains = ets:new(emqx_authn_chains, [named_table, public, set, {keypos, 2}]),
+    lists:foreach(fun(I) ->
+                      true = ets:insert(emqx_authn_chains, {chain, list_to_atom("mqtt:chain" ++ integer_to_list(I)),
+                                                            [authenticator]})
+                  end, lists:seq(1, N)).
+
 ready() ->
     ok = application:start(emqx_machine),
+    chains(1),
     hooks([{emqx_authn_chains, authenticate, []}], [{emqx_authz, authorize, [[]]}]).
 
 setup("open") -> ready();
-setup("open_no_authenticator") -> ready(), hooks([], [{emqx_authz, authorize, [[]]}]);
-setup("waiting_machine") -> hooks([{emqx_authn_chains, authenticate, []}], [{emqx_authz, authorize, [[]]}]);
+setup("waiting_machine") ->
+    chains(1), hooks([{emqx_authn_chains, authenticate, []}], [{emqx_authz, authorize, [[]]}]);
 setup("waiting_authn") -> ready(), hooks([{emqx_authn_chains, authenticate_deny, []}], [{emqx_authz, authorize, [[]]}]);
+setup("waiting_authn_gap") -> ready(), hooks([], [{emqx_authz, authorize, [[]]}]);
+setup("waiting_no_authenticator") ->
+    ok = application:start(emqx_machine), chains(0), hooks([], [{emqx_authz, authorize, [[]]}]);
 setup("waiting_authz") -> ready(), hooks([{emqx_authn_chains, authenticate, []}], [{emqx_authz, authorize_deny, []}]);
 setup("waiting_hooks_crash") -> ready(), persistent_term:put(stub_hooks_crash, true);
 setup("failed_start") ->
     ready(), persistent_term:put(stub_start, {raise, {failed_to_start, "tcp:default(0.0.0.0:1883) : eaddrinuse"}});
 setup("failed_closed") -> ready(), persistent_term:put(stub_start, stays_closed);
-setup("ungated") -> ready().
+setup("ungated") -> ready();
+setup("ungated_env") -> ready(), ok = application:set_env(emqx, boot_modules, [broker, listeners]);
+setup("ungated_running") -> ready(), persistent_term:put(stub_running, true);
+setup("open_again") ->
+    ready(), persistent_term:put(woow_listener_gate, opened), ok = application:unset_env(emqx, boot_modules),
+    persistent_term:put(stub_running, true);
+setup("double_flag") ->
+    ready(),
+    Effective = application:get_env(emqx, boot_modules),
+    io:format("info double_flag: init:get_argument(emqx) = ~p; the effective boot_modules = ~p~n",
+              [init:get_argument(emqx), Effective]),
+    persistent_term:put(stub_effective, Effective).
 
-check("open", {woow_gate, open, ['tcp:default']}, undefined, 1) -> true;
-check("open_no_authenticator", {woow_gate, open, ['tcp:default']}, undefined, 1) -> true;
-check("waiting_" ++ _, {woow_gate, waiting}, {ok, [broker]}, 0) -> true;
+check("open", {woow_gate, open, ['tcp:default']}, undefined, 1) -> persistent_term:get(woow_listener_gate, none) =:= opened;
+check("waiting_machine", {woow_gate, waiting, booting}, {ok, [broker]}, 0) -> true;
+check("waiting_authn", {woow_gate, waiting, authn}, {ok, [broker]}, 0) -> true;
+check("waiting_authn_gap", {woow_gate, waiting, authn}, {ok, [broker]}, 0) -> true;
+check("waiting_no_authenticator", {woow_gate, waiting, no_authenticator}, {ok, [broker]}, 0) -> true;
+check("waiting_authz", {woow_gate, waiting, authz}, {ok, [broker]}, 0) -> true;
+check("waiting_hooks_crash", {woow_gate, waiting, {unreadable, error, stub_crash}}, {ok, [broker]}, 0) -> true;
 check("failed_start", {woow_gate, failed, {error, {failed_to_start, "tcp:default" ++ _}}, ['tcp:default']}, undefined, 1) -> true;
 check("failed_closed", {woow_gate, failed, ok, ['tcp:default']}, undefined, 1) -> true;
-check("ungated", {woow_gate, ungated}, undefined, 0) -> true;
+check("ungated", {woow_gate, ungated, undefined}, undefined, 0) -> true;
+check("ungated_env", {woow_gate, ungated, {ok, [broker, listeners]}}, {ok, [broker, listeners]}, 0) -> true;
+check("ungated_running", {woow_gate, ungated, ['tcp:default']}, {ok, [broker]}, 0) -> true;
+check("open_again", {woow_gate, open, ['tcp:default']}, undefined, 1) -> true;
+check("double_flag", Answer, Env, Starts) ->
+    case persistent_term:get(stub_effective) of
+        {ok, [broker]} -> Answer =:= {woow_gate, open, ['tcp:default']} andalso Env =:= undefined andalso Starts =:= 1;
+        Effective -> Answer =:= {woow_gate, ungated, Effective} andalso Env =:= Effective andalso Starts =:= 0
+    end;
 check(_, _, _, _) -> false.
 ERL
 printf '%s\n' '{application, emqx, [{description, "stand-in"}, {vsn, "0"}, {modules, []}, {registered, []}, {applications, [kernel, stdlib]}]}.' >"$T/emqx.app"
@@ -128,10 +174,12 @@ erl_case() {
   fi
 }
 
-for c in open open_no_authenticator waiting_machine waiting_authn waiting_authz waiting_hooks_crash failed_start failed_closed; do
+for c in open waiting_machine waiting_authn waiting_authn_gap waiting_no_authenticator waiting_authz waiting_hooks_crash \
+  failed_start failed_closed ungated_env ungated_running open_again; do
   erl_case "$c" "$T/gate.expr" -emqx boot_modules '[broker]'
 done
 erl_case ungated "$T/gate.expr"
+erl_case double_flag "$T/gate.expr" -emqx boot_modules '[broker]' -emqx boot_modules '[broker,listeners]'
 
 # The other calls handed to emqx eval parse too.
 unit_stop=$(sed -nE 's|^ExecStop=-/usr/bin/timeout --kill-after=5 20 /usr/bin/podman exec woow-emqx /opt/emqx/bin/emqx eval "(.*)"$|\1|p' "$REPO/quadlet/emqx.container")

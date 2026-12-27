@@ -247,7 +247,8 @@ scripts/upgrade.sh            # add --cold before an EMQX major-version upgrade
 
 `upgrade.sh` does the following:
 
-1. Takes a backup.
+1. Takes a backup. With `--cold` it pulls the new images first, and the broker stays stopped from the
+   cold copy until step 3 starts it under the new units (no start under the old units in between).
 2. Saves the installed units.
 3. Runs `install.sh`, which pulls the new images before touching any unit.
 4. Runs the smoke test.
@@ -277,13 +278,21 @@ and accepts any login in between: a wrong password and no credentials at all. Th
 without them (`ERL_AFLAGS=-emqx boot_modules [broker]` in `quadlet/emqx.container`, which neither the
 env file nor the settings page can change) and opens them in `ExecStartPost=` with
 `config/listener-gate.sh`, installed as `~/.config/emqx/listener-gate.sh`: it waits until every EMQX
-application has started and authentication and authorization are initialized, then opens every enabled
-listener and checks that they run. A start or restart through `systemctl --user`, `install.sh`,
-`upgrade.sh` or the settings page returns once the listeners are open; the dashboard and the healthcheck
-do not wait for them. When the listeners cannot be opened (not within 300 s, or a listener does not
-start), the gate closes the ones that run, stops the broker container and fails the start:
+application has started and authentication and authorization are in place, checks in the running broker
+that it booted without its listeners, then opens every enabled listener and checks that they run.
+Without any MQTT authenticator (EMQX would let every client in) it keeps them closed, says so once in
+the journal, and opens them as soon as one is added, for example on the dashboard. A start or restart
+through `systemctl --user`, `install.sh`, `upgrade.sh` or the settings page returns once the listeners
+are open; the dashboard and the healthcheck do not wait for them. When the listeners cannot be opened
+(not within 300 s, or a listener does not start), the gate closes the ones that run, stops the broker
+container (or says that podman killed it when it did not stop within 30 s) and fails the start:
 `systemctl --user status emqx.service` shows the failed start, the journal has
-`listener-gate: ERROR: ...`, and systemd starts the broker again (`Restart=always`). The gate goes once the image refuses connections until the node is ready
+`listener-gate: ERROR: ...`, and systemd starts the broker again (`Restart=always`). A stop or restart
+that arrives while the gate still waits (the unit is "activating") skips `ExecStop=`: systemd runs it
+only for a service that finished starting. It sends SIGTERM, which does not stop EMQX, kills the broker
+after `TimeoutStopSec=60`, and Quadlet removes the container. Such a stop takes about a minute and ends
+EMQX without its own shutdown; the listeners are still closed then, so no client logs in while it goes
+down. The gate goes once the image refuses connections until the node is ready
 ([emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356),
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)).
 

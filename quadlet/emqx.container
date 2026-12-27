@@ -92,6 +92,12 @@ ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ng
 # that runs, then the broker container (podman stop), and fails, so that this start fails visibly and Restart=always
 # starts the broker again. A start or restart by systemctl, install.sh, upgrade.sh or the settings page returns once
 # the listeners are open.
+# A stop or restart that arrives while this runs (the unit is still "activating") skips ExecStop= below, Quadlet's
+# podman rm included: systemd runs ExecStop= only for a service that finished starting. It sends SIGTERM to the gate
+# and to conmon, which does not stop EMQX, kills what is left after TimeoutStopSec=60, and Quadlet's ExecStopPost=
+# removes the container: such a stop takes about a minute and ends EMQX without its own shutdown. The MQTT listeners
+# are still closed then (the gate opens them as its last step, and only once authentication and authorization are
+# ready), and a killed EMQX logs no password.
 ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh
 # Stop the MQTT listeners before the broker shuts down, so that no client can log in while it stops.
 # EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that connects
