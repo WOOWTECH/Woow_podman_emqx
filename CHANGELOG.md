@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Settings engine 2.0.8 (byte-identical to Woow_cockpit `app-settings/`, SHA-256 pinned by the tests): after a settings
+  change's `try-restart` reports success, the units are watched for 15 seconds; a unit that stops, fails or is
+  restarted again and again by systemd in that time (new settings that make the app exit right after it starts)
+  now counts as a failed run and is rolled back (2.0.7 could not see it). A run that restarts units therefore takes
+  about 15 seconds longer. The settings page no longer lists units this host does not have, or oneshot jobs a
+  timer runs, as "waiting for a restart". Requires a Cockpit that binds replays for engine 2.0.8
+  (`BOUND_REPLAY_ENGINES`): update Cockpit first.
+
 - Settings engine 2.0.7 (byte-identical to Woow_cockpit `app-settings/`, SHA-256 pinned by the tests): `podman secret
   create` passes `--replace` only for an existing secret (podman 4.9.3 on Ubuntu 24.04 refuses it for a missing one;
   EMQX was not affected because `install.sh` creates the authtoken placeholder, but the engine is shared). When the
