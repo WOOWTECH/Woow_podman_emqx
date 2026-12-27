@@ -3,19 +3,28 @@
 ## Unreleased
 
 - The broker's MQTT listeners are stopped before the broker stops: an `ExecStop=` line in `quadlet/emqx.container`
-  (every restart, `systemctl --user stop`, a shutdown) and `app_stop_listeners` in `scripts/common.sh` for the
-  rollback of `scripts/upgrade.sh`, which restarts saved units that can be older than that line. EMQX 5.8.9 closes its
-  listeners last, after the applications behind them: a client that logged in during that window crashed the
-  authentication hook, and EMQX logged the failed call with its arguments, the client's password included; the
-  smoke test's A8 then failed and `upgrade.sh` rolled back. The call (`emqx_listeners:stop_listener/1` for each
-  running listener, what `emqx ctl listeners stop` does) is runtime only: the configuration keeps every listener
-  enabled. It is bounded (20 s, then SIGKILL after 5 s more) and never fatal (`-`): Quadlet's own stop runs after it
-  in every case, within `TimeoutStopSec=60` and within the 180 s shutdown budget of the README's drop-in.
+  (every restart, `systemctl --user stop`, a shutdown), and `app_stop_listeners` in `scripts/common.sh` for the
+  scripts that can stop the broker while an older unit is still installed: the cold backup that
+  `scripts/upgrade.sh --cold` takes before it installs the new units, a cold `scripts/restore.sh`,
+  `scripts/uninstall.sh`, the rollback of `scripts/upgrade.sh` (it restarts the saved units), and the cutover and
+  the rollback of `scripts/migrate-legacy.sh` (the cutover stops the legacy container with `podman stop`). When the
+  stop or restart that follows fails and the same broker still runs, `app_listeners_back` opens its listeners again,
+  so that it keeps serving; the rollback of `scripts/upgrade.sh` then stops with its own message instead of
+  reporting a rollback. EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that
+  logged in during that window crashed the authentication hook, and EMQX logged the failed call with its arguments,
+  the client's password included; the smoke test's A8 then failed and `upgrade.sh` rolled back. The calls
+  (`emqx_listeners:stop_listener/1` for each running listener, what `emqx ctl listeners stop` does, and
+  `emqx_listeners:start_listener/1` for each enabled listener that does not run) are runtime only: the configuration
+  keeps every listener enabled. They are bounded (20 s, then SIGKILL after 5 s more) and never fatal (the unit's line
+  has `-`): Quadlet's own stop runs after it in every case, within `TimeoutStopSec=60` and within the 180 s shutdown
+  budget of the README's drop-in. Stop or restart the broker only through `systemctl --user` or these scripts:
+  `podman stop` or `podman restart` bypasses the listener stop.
   Upstream: EMQX 6.0.4, 6.1.5, 6.2.4 and 6.3.0 stop the listeners before the applications
   ([emqx/emqx#18523](https://github.com/emqx/emqx/pull/18523)), and so does EMQX Enterprise 5.8.12
   ([emqx/emqx#18623](https://github.com/emqx/emqx/pull/18623)); EMQX 5.9.0 and later also redact the arguments of a
-  failed hook call ([emqx/emqx#14261](https://github.com/emqx/emqx/pull/14261)). The open-source 5.8 line ends at
-  5.8.9, and 5.9.0 and later are under the Business Source License 1.1: the image stays at 5.8.9.
+  failed hook call (commit [c6f8e23](https://github.com/emqx/emqx/commit/c6f8e2369c7d981e409977a9a1309d87e94dcd67),
+  which reached master with the merge of emqx/emqx#14261). The open-source 5.8 line ends at 5.8.9, and 5.9.0 and
+  later are under the Business Source License 1.1: the image stays at 5.8.9.
 - `tests/smoke.sh` A8 counts the emqx.service journal of the current broker run: from the start of the current
   invocation, or from the new `--since T` when that is earlier (`install.sh` and `upgrade.sh` pass the moment they
   started, so a password logged by their own restart still fails). A password that an earlier run left in the journal
