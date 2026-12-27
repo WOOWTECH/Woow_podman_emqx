@@ -14,7 +14,11 @@
   broker (`app_unit_broker_id`: this package installed `emqx.container`, `emqx.service` is active and its
   `PODMAN_SYSTEMD_UNIT` label is on the running `woow-emqx`), so another container of that name, such as a
   compose-era broker on a host without these units, keeps its listeners; when the broker still runs after the unit
-  stop, it gets them back, and `--purge` then stops before it deletes anything. EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that
+  stop, it gets them back, and `--purge` then stops before it deletes anything. The rollback of
+  `scripts/migrate-legacy.sh` uses the same guard before it removes the units: a `woow-emqx` that no unit of this
+  package runs keeps its listeners when the rollback stops on it; this package's broker, when its unit stop leaves it
+  running, is removed as a Quadlet leftover with its listeners still stopped, or gets them back when the rollback
+  stops while it still runs. EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that
   logged in during that window crashed the authentication hook, and EMQX logged the failed call with its arguments,
   the client's password included; the smoke test's A8 then failed and `upgrade.sh` rolled back. The calls
   (`emqx_listeners:stop_listener/1` for each running listener, what `emqx ctl listeners stop` does, and
