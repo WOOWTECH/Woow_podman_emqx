@@ -8,6 +8,7 @@ unknown phase, so that even past the guard the script only creates its scratch d
   python3 tests/test_stop_path_e2e.py
 """
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -117,6 +118,231 @@ class StandInBroker:
         self.sock.close()
 
 
+class SessionBroker(StandInBroker):
+    """The stand-in broker with what the session helpers need, on exact topics only: SUBSCRIBE (SUBACK), PUBLISH at
+    QoS 1 (PUBACK), retained messages (kept across a restart, like EMQX's disc retainer), sessions of clients that
+    connect with clean session off (subscriptions kept and QoS 1 messages queued while they are offline; a restart
+    drops them, like EMQX 5.8.9's in-memory sessions)."""
+
+    def __init__(self, user, password):
+        self.retained, self.sessions, self.online = {}, {}, {}
+        super().__init__(user, password)
+
+    def restart(self, down_s):
+        with self.lock:
+            self.sessions.clear()
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)  # wakes the accept loop (no client connects here), freeing the port
+        super().restart(down_s)
+
+    @staticmethod
+    def parse_connect_full(pkt):
+        def s(buf, i):
+            n = int.from_bytes(buf[i:i + 2], 'big')
+            return buf[i + 2:i + 2 + n].decode(), i + 2 + n
+        _, i = s(pkt, 0)
+        flags = pkt[i + 1]
+        client_id, i = s(pkt, i + 4)
+        user = password = None
+        if flags & 0x80:
+            user, i = s(pkt, i)
+        if flags & 0x40:
+            password, i = s(pkt, i)
+        return client_id, bool(flags & 0x02), user, password
+
+    @staticmethod
+    def publish(conn, topic, payload, retain):
+        body = e2e.mqtt_str(topic) + (7).to_bytes(2, 'big') + payload
+        conn.sendall(bytes([0x32 | (0x01 if retain else 0x00)]) + e2e.remaining_length(len(body)) + body)
+
+    def serve(self, conn):
+        client_id = clean = None
+        try:
+            while True:
+                head, body = e2e.read_packet(conn)
+                kind = head & 0xF0
+                if kind == 0x10:
+                    client_id, clean, user, password = self.parse_connect_full(body)
+                    if (user, password) != (self.user, self.password):
+                        conn.sendall(bytes([0x20, 0x02, 0x00, 4 if user else 5]))
+                        return
+                    with self.lock:
+                        session = self.sessions.pop(client_id, None) if clean else self.sessions.get(client_id)
+                        present = session is not None
+                        if session is None:
+                            session = {'subs': set(), 'queue': []}
+                            if not clean:
+                                self.sessions[client_id] = session
+                        self.online[client_id] = (conn, session)
+                        queued, session['queue'] = session['queue'], []
+                    conn.sendall(bytes([0x20, 0x02, 0x01 if present else 0x00, 0x00]))
+                    for topic, payload in queued:
+                        self.publish(conn, topic, payload, False)
+                elif kind == 0x80:
+                    pid, topic_len = body[:2], int.from_bytes(body[2:4], 'big')
+                    topic = body[4:4 + topic_len].decode()
+                    with self.lock:
+                        self.online[client_id][1]['subs'].add(topic)
+                        retained = self.retained.get(topic)
+                    conn.sendall(bytes([0x90, 0x03]) + pid + bytes([1]))
+                    if retained is not None:
+                        self.publish(conn, topic, retained, True)
+                elif kind == 0x30:
+                    msg = e2e.parse_publish(head, body)
+                    payload = msg['payload'].encode()
+                    with self.lock:
+                        if msg['retain']:
+                            self.retained[msg['topic']] = payload
+                        online = [c for cid, (c, sess) in self.online.items()
+                                  if cid != client_id and msg['topic'] in sess['subs']]
+                        for cid, sess in self.sessions.items():
+                            if cid not in self.online and msg['topic'] in sess['subs']:
+                                sess['queue'].append((msg['topic'], payload))
+                    conn.sendall(bytes([0x40, 0x02]) + msg['pid'].to_bytes(2, 'big'))
+                    for c in online:
+                        self.publish(c, msg['topic'], payload, False)
+                elif kind == 0xC0:
+                    conn.sendall(bytes([0xD0, 0x00]))
+                elif kind == 0xE0:
+                    return
+        except (OSError, ConnectionError):
+            return
+        finally:
+            with self.lock:
+                if client_id is not None and self.online.get(client_id, (None,))[0] is conn:
+                    del self.online[client_id]
+            conn.close()
+
+
+class SessionTest(unittest.TestCase):
+    """retain-set / retain-check and session-create / session-publish / session-check against SessionBroker."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        e2e.write_private(self.dir / 'mqtt-password', 'Pkg0User0Password0For0The0Tests1')
+        self.broker = SessionBroker('woow', 'Pkg0User0Password0For0The0Tests1')
+
+    def tearDown(self):
+        self.broker.close()
+        self.tmp.cleanup()
+
+    def run_cmd(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                e2e.main([args[0], '--dir', str(self.dir), '--user', 'woow', '--port', str(self.broker.port),
+                          '--wait', '1', *args[1:]])
+                code = 0
+            except SystemExit as err:
+                code = err.code
+        self.assertNotIn('Pkg0User0Password', out.getvalue())
+        return code, out.getvalue()
+
+    def test_retained_message(self):
+        self.assertEqual(self.run_cmd('retain-set', '--topic', 'woow/e2e/retained', '--payload', 'kept-1')[0], 0)
+        code, out = self.run_cmd('retain-check', '--topic', 'woow/e2e/retained', '--payload', 'kept-1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('intact', out)
+        code, out = self.run_cmd('retain-check', '--topic', 'woow/e2e/retained', '--payload', 'other')
+        self.assertEqual(code, 1, out)
+        self.assertIn('changed', out)
+        code, out = self.run_cmd('retain-check', '--topic', 'woow/e2e/nothing', '--payload', 'kept-1')
+        self.assertEqual(code, 1, out)
+        self.assertIn('no retained message', out)
+        self.broker.restart(0.2)
+        self.assertEqual(self.run_cmd('retain-check', '--topic', 'woow/e2e/retained', '--payload', 'kept-1')[0], 0)
+
+    def test_persistent_session(self):
+        sess = ('--client-id', 'e2e-session-0', '--topic', 'woow/e2e/session')
+        code, out = self.run_cmd('session-create', *sess)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.run_cmd('session-publish', '--topic', 'woow/e2e/session', '--payload', 'queued-1')[0], 0)
+        code, out = self.run_cmd('session-check', *sess, '--payload', 'queued-1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('session present yes, the queued message delivered', out)
+        # the message was delivered once: a second look finds the session, not the message
+        code, out = self.run_cmd('session-check', *sess, '--payload', 'queued-1')
+        self.assertEqual(code, 1, out)
+        self.assertIn('session present yes, the queued message not delivered', out)
+        # an older message queued on the same topic does not hide the one looked for
+        for payload in ('older', 'queued-3'):
+            self.assertEqual(self.run_cmd('session-publish', '--topic', 'woow/e2e/session', '--payload', payload)[0], 0)
+        code, out = self.run_cmd('session-check', *sess, '--payload', 'queued-3')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.run_cmd('session-publish', '--topic', 'woow/e2e/session', '--payload', 'queued-2')[0], 0)
+        self.broker.restart(0.2)
+        code, out = self.run_cmd('session-check', *sess, '--payload', 'queued-2')
+        self.assertEqual(code, 1, out)
+        self.assertIn('session present no', out)
+
+    def test_wrong_password_is_an_error(self):
+        e2e.write_private(self.dir / 'mqtt-password', 'not-the-password')
+        with self.assertRaises(ConnectionError):
+            e2e.main(['retain-set', '--dir', str(self.dir), '--user', 'woow', '--port', str(self.broker.port),
+                      '--topic', 'woow/e2e/retained', '--payload', 'x'])
+
+
+class ClientsBackTest(unittest.TestCase):
+    def test_every_package_client_logged_in_after(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = Path(d) / 'status.json'
+
+            def write(last):
+                clients = [{'kind': 'churn', 'id': f'e2e-churn-{i}', 'last_ok': last[i]} for i in range(2)]
+                clients += [{'kind': 'hold', 'id': 'e2e-hold-0', 'last_ok': last[2]},
+                            {'kind': 'anonymous', 'id': 'e2e-anonymous-0', 'last_ok': None}]
+                status.write_text(json.dumps({'clients': clients}))
+
+            for last, code, text in (([12.0, 13.0, 14.0], 0, '3 of 3 package clients logged in after 10.0'),
+                                     ([12.0, 9.0, 14.0], 1, '(not yet: e2e-churn-1)'),
+                                     ([12.0, 13.0, None], 1, '2 of 3')):
+                write(last)
+                out = io.StringIO()
+                with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(out):
+                    e2e.main(['clients-back', '--file', str(status), '--after', '10'])
+                self.assertEqual(cm.exception.code, code, last)
+                self.assertIn(text, out.getvalue())
+
+
+class DashboardTest(unittest.TestCase):
+    def test_login(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                good = self.path == '/api/v5/login' and body == {'username': 'admin', 'password': 'Dash0Pw0For0Test'}
+                reply = json.dumps({'token': 'tok-0123456789'} if good else {'code': 'BAD_USERNAME_OR_PWD'}).encode()
+                self.send_response(200 if good else 401)
+                self.send_header('Content-Length', str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                for password, code, text in (('Dash0Pw0For0Test', 0, 'HTTP 200, token received'),
+                                             ('wrong', 1, 'HTTP 401, token missing')):
+                    e2e.write_private(Path(d) / 'dashboard-password', password)
+                    out = io.StringIO()
+                    with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(out):
+                        e2e.main(['dashboard', '--dir', d, '--url', f'http://127.0.0.1:{server.server_port}/'])
+                    self.assertEqual(cm.exception.code, code)
+                    self.assertIn(text, out.getvalue())
+                    self.assertNotIn('tok-0123456789', out.getvalue())
+                out = io.StringIO()
+                with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(out):
+                    e2e.main(['dashboard', '--dir', d, '--url', 'http://127.0.0.1:9/'])
+                self.assertEqual(cm.exception.code, 1)
+                self.assertIn('failed', out.getvalue())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class MaskTest(unittest.TestCase):
     def test_one_command_per_line(self):
         self.assertEqual(e2e.mask_lines('user_id,password\nwoow,abc,false\n'),
@@ -206,6 +432,15 @@ class FleetTest(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 e2e.main(['gap', '--file', str(status), '--from', str(before), '--to', str(before + 3)])
             self.assertGreaterEqual(float(out.getvalue()), 1.0)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                e2e.main(['gap', '--file', str(status), '--from', str(before), '--to', str(before + 3), '--start'])
+            began = float(out.getvalue())
+            self.assertTrue(before - 0.5 <= began <= before + 0.5, (before, began))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                e2e.main(['gap', '--file', str(status), '--from', '1', '--to', '2', '--start'])
+            self.assertEqual(out.getvalue(), '\n')
         broker.close()
 
 
@@ -292,6 +527,51 @@ class CountTest(unittest.TestCase):
         stops, starts = e2e.windows(e2e.parse_journal('\n'.join(lines)))
         self.assertEqual(stops, [[200000000, 204000000]])
         self.assertEqual(starts, [[100000000, 101000000], [208000000, 208400000], [301000000, 301250000]])
+
+    def test_gated_starts(self):
+        gate = e2e.GATE_OPENED + ' of woow-emqx 3 s after the start: tcp:default ssl:default'
+        lines = [
+            entry(100, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            # the dashboard's listener starts while the broker boots, the MQTT listeners do not (the gate)
+            entry(101, 'Listener http:dashboard on :18083 started.'),
+            entry(102, 'EMQX 5.8.9 is running now!'),
+            entry(102.5, 'listener-gate: waiting until authentication and authorization of woow-emqx are ready'),
+            entry(103.0, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(103.1, 'Listener ssl:default on 0.0.0.0:8883 started.'),
+            entry(103.2, gate),
+            entry(200, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
+            entry(204, 'Stopped emqx.service - Woow EMQX MQTT broker.', e2e.MSG_STOPPED),
+            entry(205, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            entry(206, 'Listener http:dashboard on :18083 started.'),
+            entry(207, 'EMQX 5.8.9 is running now!'),
+            entry(208, 'listener-gate: ERROR: the MQTT listeners of woow-emqx were not opened within 1 s'),
+            # a start of the old unit: the listeners start while the broker boots
+            entry(300, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            entry(301, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(301.3, 'EMQX 5.8.9 is running now!'),
+        ]
+        entries = e2e.parse_journal('\n'.join(lines))
+        stops, starts = e2e.windows(entries)
+        self.assertEqual(starts, [[301000000, 301300000]])
+        res = e2e.count(entries, [], {}, accepted_at=[103.5, 150.0, 301.1])
+        self.assertEqual((res['starts'], res['gate_opens'], res['gate_errors']), (1, 1, 1))
+        self.assertEqual(res['mqtt_listener_starts'], 3)  # the dashboard's listener is none of them
+        self.assertEqual((res['gate_open_after_s_median'], res['gate_open_after_s_max']), (1.2, 1.2))
+        self.assertEqual((res['probe_accepted_in_starts'], res['probe_accepted_elsewhere'],
+                          res['probe_accepted_total']), (1, 2, 3))
+        later = e2e.count(entries, [], {}, accepted_at=[103.5, 150.0, 301.1], since_us=int(199 * 1e6))
+        self.assertEqual((later['gate_opens'], later['gate_errors'], later['probe_accepted_total']), (0, 1, 1))
+
+    def test_balance(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'counts.jsonl'
+            for row, code in (({'stops': 3, 'starts': 1, 'gate_opens': 2, 'gate_errors': 0}, 0),
+                              ({'stops': 3, 'starts': 1, 'gate_opens': 1, 'gate_errors': 0}, 1),
+                              ({'stops': 2, 'starts': 0, 'gate_opens': 2, 'gate_errors': 1}, 1)):
+                f.write_text(json.dumps({'label': 'L', **row}) + '\n')
+                with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(io.StringIO()):
+                    e2e.main(['balance', '--file', str(f), '--label', 'L'])
+                self.assertEqual(cm.exception.code, code, row)
 
     def test_listener_stop_line(self):
         self.assertTrue(e2e.is_listener_stop_result("[{'tcp:default',ok}]"))

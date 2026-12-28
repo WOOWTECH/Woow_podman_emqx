@@ -247,7 +247,8 @@ scripts/upgrade.sh            # add --cold before an EMQX major-version upgrade
 
 `upgrade.sh` does the following:
 
-1. Takes a backup.
+1. Takes a backup. With `--cold` it pulls the new images first, and the broker stays stopped from the
+   cold copy until step 3 starts it under the new units (no start under the old units in between).
 2. Saves the installed units.
 3. Runs `install.sh`, which pulls the new images before touching any unit.
 4. Runs the smoke test.
@@ -270,6 +271,31 @@ container UI, bypasses the listener stop. The smoke test's A8 counts the broker'
 start of the current broker run, or from the start of `install.sh` or `upgrade.sh` when that is
 earlier: a password logged by their restart still fails the upgrade, while one that an earlier run
 left behind is a WARN until the journal rotates.
+
+Every start of the broker opens its MQTT listeners only once its authentication and authorization are
+ready. EMQX 5.8.9 opens them while it boots, a fraction of a second before its authentication is up,
+and accepts any login in between: a wrong password and no credentials at all. The unit boots the broker
+without them (`ERL_AFLAGS=-emqx boot_modules [broker]` in `quadlet/emqx.container`, which neither the
+env file nor the settings page can change) and opens them in `ExecStartPost=` with
+`config/listener-gate.sh`, installed as `~/.config/emqx/listener-gate.sh`: it waits until every EMQX
+application has started and authentication and authorization are in place, checks in the running broker
+that it booted without its listeners, then opens every enabled listener and checks that they run.
+Without any MQTT authenticator (EMQX would let every client in) it keeps them closed, says so once in
+the journal, and opens them as soon as one is added, for example on the dashboard. A start or restart
+through `systemctl --user`, `install.sh`, `upgrade.sh` or the settings page returns once the listeners
+are open; the dashboard and the healthcheck do not wait for them. When the listeners cannot be opened
+(not within 300 s, or a listener does not start), the gate closes the ones that run, stops the broker
+container (or says that podman killed it when it did not stop within 30 s) and fails the start:
+`systemctl --user status emqx.service` shows the failed start, the journal has
+`listener-gate: ERROR: ...`, and systemd starts the broker again (`Restart=always`). A stop or restart
+that arrives while the gate still waits (the unit is "activating") skips `ExecStop=`: systemd runs it
+only for a service that finished starting. Quadlet's `ExecStopPost=` then stops and removes the broker
+(EMQX's own shutdown; about 2 s in the e2e run), and the unit shows as failed (result `signal`) until it
+starts again. The listeners are still closed then, so no client logs in during that shutdown; only a
+stop within about a second of the gate opening them shuts EMQX down with them open, as stops did before
+the listener stop. The gate goes once the image refuses connections until the node is ready
+([emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356),
+[emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)).
 
 ## Backup and restore
 
@@ -394,6 +420,7 @@ quadlet/                 Quadlet units with @@VAR@@ tokens; quadlet/render-vars 
 quadlet/optional/        the ngrok tunnel unit
 config/emqx.env.example  template for ~/.config/emqx/emqx.env
 config/base.hocon        authenticator defaults, installed to ~/.config/emqx/base.hocon
+config/listener-gate.sh  emqx.service's ExecStartPost=: opens the MQTT listeners once authentication is ready
 scripts/                 install, upgrade, uninstall, backup, restore, ngrok-url, migrate-legacy
 scripts/legacy-common.sh the rename-vs-capture rollback helpers and the volume adoption proof
 scripts/render-args.sh   values computed from the env file (shared by install.sh and tests/dryrun.sh)
@@ -403,6 +430,8 @@ tests/dryrun.sh          render + Quadlet 4.9.3 dry-run + systemd-analyze verify
 tests/smoke.sh           post-install checks on a host
 tests/smoke-a8.sh        A8's journal window (the current broker run, --since), against stand-ins (CI)
 tests/stop-listeners.sh  the listener stop before the broker stops: the unit line and app_stop_listeners (CI)
+tests/listener-gate.sh   the start gate against a podman stand-in: retries, bounds, failures (CI)
+tests/listener-gate-erlang.sh  the start gate's Erlang call on an Erlang VM with stand-in EMQX modules (CI)
 tests/stop-path-e2e.sh   the stop path under MQTT load, really run on throwaway GitHub runners (stop-path-e2e.yml)
 tests/lint-repo.sh       credential scan, compose removal, README and EMQX invariants (CI)
 tests/rollback-model.sh  the rollback model and the adoption proof, against tests/shims (CI)

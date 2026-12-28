@@ -4,21 +4,30 @@ name: Stop path under load (e2e)
 #   baseline  main 25a2352, before the fix: 5 restarts and upgrade.sh under the load; the defect must reproduce. It
 #             tests main, not this branch, and passed in runs 52152073463 and 52153081684: it runs on workflow_dispatch
 #             only.
-#   fixed     the state before (main 25a2352, or 937ab4b), 2 restarts under its own unit (password lines of earlier
-#             runs in the journal), A8 of this branch on those lines (--since before them: FAIL; without: PASS and
+#   fixed     the state before (the head of pull request #21 8cda02b, which this branch builds on; main 25a2352; or
+#             937ab4b), 3 restarts under its own unit (the "before" of the start gate: logins with a wrong password or
+#             without credentials accepted while the broker starts; from main and 937ab4b also password lines of
+#             earlier runs in the journal, on which A8 of this branch runs: --since before them FAIL, without PASS and
 #             WARN), upgrade.sh of this branch with a full smoke test that fails on purpose (the rollback), upgrade.sh
 #             while systemd refuses every restart (the broker that still runs gets its listeners back), the real
-#             upgrade.sh (from 937ab4b with --cold: the cold backup stops the broker under the unit before the fix), 5
-#             restarts, upgrade.sh again, a restart while the broker does not answer; no password in the journal from
-#             the first act of this branch on. Then uninstall.sh of this branch: of the package broker (listeners
-#             stopped first), and with a container named woow-emqx that no unit runs (its listeners stay open).
+#             upgrade.sh (from 937ab4b with --cold: the cold backup stops the broker under the unit before the fix and
+#             leaves it stopped, so that it starts again only under the new unit), 5 restarts, a runtime setting
+#             changed through the settings engine and back, upgrade.sh again, a restart while the broker does not
+#             answer. Every start of this branch must open the MQTT listeners through the start gate and accept no
+#             login that must fail; all 8 clients, the dashboard login, the healthcheck and the retained message come
+#             back; no password in the journal from the first act of this branch on. Then a start gate that cannot
+#             open the listeners in time (the start fails visibly), a stop while the unit is still activating
+#             (systemd skips ExecStop=; how long it takes is recorded), uninstall.sh of this branch: of the package
+#             broker (listeners stopped first), and with a container named woow-emqx that no unit runs (its listeners
+#             stay open).
 # Public sources only (this repository, images pinned by digest); throwaway generated credentials, masked line by
 # line before use; the artifact holds counts, check results and script logs (scrubbed), never a journal.
-# The push filter names this pull request's branch only. When the branch is merged, change it (for example to main
-# with a paths filter) or keep workflow_dispatch alone: on main this filter never matches.
+# The push filter names this pull request's branch only (the start gate, stacked on pull request #21). When the
+# branch is merged, change it: merged into pull request #21's branch, back to [fix/no-password-in-logs-20261228];
+# merged into main, to main with a paths filter, or keep workflow_dispatch alone. Elsewhere this filter never matches.
 on:
   push:
-    branches: [fix/no-password-in-logs-20261228]
+    branches: [fix/start-gate-20261228]
   workflow_dispatch:
 permissions:
   contents: read
@@ -83,19 +92,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # the head of pull request #21: the listener stop, no start gate (no password lines, so no A8 step)
+          - name: PR 21 head 8cda02b
+            from: 8cda02b79562682a1671efaed253ec197eb6e069
+            slug: pr21-8cda02b
+            upgrade: hot
+            stops_listeners: 1
+            a8: false
           - name: main 25a2352
             from: 25a2352d24a7973b200a1abdfa431c87ecfe1fe5
             slug: main-25a2352
             upgrade: hot
+            stops_listeners: 0
+            a8: true
           # the first image's EMQX commit: its first upgrade.sh --cold stops the broker under the unit before the fix
           - name: 937ab4b
             from: 937ab4b15fb7d33ce89befa988cde3d1db4741b8
             slug: 937ab4b
             upgrade: cold
+            stops_listeners: 0
+            a8: true
     env:
       E2E_JOB: fixed from ${{ matrix.name }}
       E2E_FROM: ${{ matrix.from }}
       E2E_UPGRADE: ${{ matrix.upgrade }}
+      E2E_BEFORE_STOPS_LISTENERS: ${{ matrix.stops_listeners }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,10 +136,11 @@ jobs:
         run: tests/stop-path-e2e.sh install "$E2E_FROM"
       - name: MQTT clients that keep reconnecting
         run: tests/stop-path-e2e.sh clients-start
-      - name: 2 restarts under the unit of the state before (password lines of earlier runs)
+      - name: 3 restarts under the unit of the state before (the start window; password lines of earlier runs)
         timeout-minutes: 15
-        run: tests/stop-path-e2e.sh restarts 2 before
+        run: tests/stop-path-e2e.sh restarts 3 before
       - name: A8 of this branch on those lines (--since before them fails; the current run passes)
+        if: ${{ matrix.a8 }}
         timeout-minutes: 10
         run: tests/stop-path-e2e.sh a8-current-run
       - name: From here on this branch acts
@@ -135,15 +157,24 @@ jobs:
       - name: 5 restarts of emqx.service under load
         timeout-minutes: 20
         run: tests/stop-path-e2e.sh restarts 5 fixed
+      - name: A runtime setting changed through the settings engine (the Cockpit page) and back
+        timeout-minutes: 15
+        run: tests/stop-path-e2e.sh settings-apply
       - name: upgrade.sh of this branch again (nothing to change)
         timeout-minutes: 20
         run: tests/stop-path-e2e.sh upgrade again
       - name: A restart while the broker does not answer
         timeout-minutes: 15
         run: tests/stop-path-e2e.sh frozen-restart
-      - name: Verdict (no password in the journal since this branch acted)
+      - name: Verdict (no password in the journal and no login that must fail accepted since this branch acted)
         if: ${{ !cancelled() }}
         run: tests/stop-path-e2e.sh assert-fixed
+      - name: A start gate that cannot open the listeners in time (the start fails visibly)
+        timeout-minutes: 15
+        run: tests/stop-path-e2e.sh gate-fails
+      - name: A stop while emqx.service is still activating (systemd skips ExecStop=)
+        timeout-minutes: 12
+        run: tests/stop-path-e2e.sh stop-while-activating
       - name: uninstall.sh of this branch (the package broker under its unit)
         timeout-minutes: 10
         run: tests/stop-path-e2e.sh uninstall-unit

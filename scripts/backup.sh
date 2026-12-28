@@ -6,6 +6,9 @@
 #   scripts/backup.sh --cold   also stop the broker and export the whole woow_emqx_data volume
 #                              (podman volume export), then start it again. Use before upgrades that
 #                              cross an EMQX major version.
+#   --leave-stopped            with --cold: leave the broker stopped once the copy is made (scripts/upgrade.sh
+#                              --cold, whose install then starts it under the new units). Started again when
+#                              the copy fails.
 #
 # Prints the backup directory on stdout. Files are 0600 in 0700 directories, with SHA256SUMS.
 # Restore with scripts/restore.sh --archive <file> --confirm-restore emqx.
@@ -17,15 +20,17 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=common.sh
 . "$REPO/scripts/common.sh"
 
-cold=0
+cold=0 leave_stopped=0
 while (($#)); do
   case $1 in
     --cold) cold=1 ;;
-    -h | --help) sed -n '2,11p' "$0"; exit 0 ;;
+    --leave-stopped) leave_stopped=1 ;;
+    -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
     *) ql_die "unknown option $1 (see --help)" ;;
   esac
   shift
 done
+((cold || !leave_stopped)) || ql_die "--leave-stopped needs --cold"
 ql_require_rootless
 ql_lock "$APP"
 [[ $(podman inspect --format '{{.State.Running}}' woow-emqx 2>/dev/null) == true ]] \
@@ -42,6 +47,9 @@ chmod 600 "$dest/$name"
 [[ -s $dest/$name ]] || ql_die "the export $name is empty"
 podman exec woow-emqx rm -f "/opt/emqx/data/backup/$name" || ql_warn "could not remove $name from the data volume"
 ql_info "exported the broker data -> $dest/$name"
+# the image of the running broker (before a cold copy stops it: Quadlet removes a stopped container)
+podman image inspect --format '{{.Id}} {{index .RepoDigests 0}}' "$(podman inspect --format '{{.ImageName}}' woow-emqx)" \
+  >"$dest/image.txt" 2>/dev/null || true
 
 # 2. optional cold copy of the whole data volume
 if ((cold)); then
@@ -61,11 +69,16 @@ if ((cold)); then
   ql_cleanup restart start_again
   ql_backup_volume woow_emqx_data "$dest" >/dev/null
   ql_cleanup_clear restart
-  start_again
-  app_wait_healthy woow-emqx 180 emqx.service
+  if ((leave_stopped)); then
+    # scripts/upgrade.sh --cold installs the new units next and starts them: no start under the installed units in
+    # between, which can be older than the start gate of the MQTT listeners (such a unit opens them while the broker
+    # boots, before authentication is ready). upgrade.sh starts them again if it ends before its install does.
+    ql_info "left ${units[*]} stopped (--leave-stopped): the caller starts them again"
+  else
+    start_again
+    app_wait_healthy woow-emqx 180 emqx.service
+  fi
 fi
-podman image inspect --format '{{.Id}} {{index .RepoDigests 0}}' "$(podman inspect --format '{{.ImageName}}' woow-emqx)" \
-  >"$dest/image.txt" 2>/dev/null || true
 app_checksums "$dest"
 ql_info "backup complete: $dest"
 printf '%s\n' "$dest"

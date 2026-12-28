@@ -13,6 +13,9 @@
 #     takes before it installs the new units, a cold restore, an uninstall, the rollback of scripts/upgrade.sh, the
 #     cutover and the rollback of scripts/migrate-legacy.sh; where the broker must go on serving after a failed stop or
 #     restart, app_listeners_back follows it;
+#   - scripts/upgrade.sh --cold starts the broker only under the new units: the cold backup leaves it stopped
+#     (--leave-stopped), the new images are pulled before, and a hook starts the units again if the upgrade ends before
+#     its install started them;
 #   - scripts/uninstall.sh, run for real against the stand-ins: it stops the listeners only when its unit stop stops
 #     this package's broker (app_unit_broker_id), and gives them back when that broker still runs after the stop; a
 #     container named woow-emqx that no unit of this package runs (a compose-era broker) keeps its listeners, with or
@@ -411,6 +414,36 @@ t_the_cold_backup_stops_the_listeners_before_it_stops_the_broker() {
   in_order scripts/backup.sh 'if ((cold)); then' 'broker=$(app_broker_id)' 'app_stop_listeners' \
     'if ! systemctl --user stop emqx.service; then' 'app_listeners_back "$broker" || true' 'ql_cleanup restart start_again'
   in_order scripts/upgrade.sh 'started=$(date +%s.%6N)' '"$REPO/scripts/backup.sh" "${backup_args[@]}"' '"$REPO/scripts/install.sh" --no-smoke'
+}
+
+# scripts/upgrade.sh --cold: no start under the installed units between the cold copy and install.sh (they can predate
+# the start gate, and opened the MQTT listeners while the broker booted). The running images are recorded and the new
+# ones pulled first; the cold backup leaves the broker stopped (--leave-stopped: no start_again and no health wait once
+# the copy is made, while a failed copy still starts it again); a hook starts the units again when upgrade.sh ends
+# before install.sh started them. Without --cold nothing of this runs.
+# shellcheck disable=SC2016 # literal code
+t_the_cold_upgrade_starts_the_broker_only_under_the_new_units() {
+  in_order scripts/upgrade.sh 'ql_lock "$APP"' ': >"$snap/images.txt"' 'start_stopped() {' 'if ((no_backup == 0)); then' \
+    'if ((cold)); then' 'ql_pull_images "$REPO/quadlet"' 'ql_cleanup cold_start start_stopped' \
+    'backup_args+=(--leave-stopped)' '"$REPO/scripts/backup.sh" "${backup_args[@]}"' 'app_snapshot "$snap/units"' \
+    '"$REPO/scripts/install.sh" --no-smoke'
+  in_order scripts/upgrade.sh 'start_stopped() {' 'active | activating | reloading | refreshing) ;;' \
+    'systemctl --user start --no-block "$u"'
+  in_order scripts/backup.sh '--leave-stopped) leave_stopped=1 ;;' '((cold || !leave_stopped)) || ql_die' \
+    '>"$dest/image.txt"' 'if ((cold)); then' 'ql_cleanup restart start_again' 'ql_backup_volume woow_emqx_data' \
+    'ql_cleanup_clear restart' 'if ((leave_stopped)); then' 'stopped (--leave-stopped)' '    start_again' \
+    'app_wait_healthy woow-emqx 180 emqx.service'
+  [[ $(grep -cF 'backup_args+=(--leave-stopped)' "$REPO/scripts/upgrade.sh") == 1 ]] ||
+    die_t "upgrade.sh must pass --leave-stopped in exactly one place (with --cold)"
+}
+
+# --leave-stopped alone is refused before anything is touched.
+t_the_backup_refuses_leave_stopped_without_cold() {
+  local out rc=0
+  out=$("$REPO/scripts/backup.sh" --leave-stopped 2>&1) || rc=$?
+  [[ $rc == 1 ]] || die_t "rc $rc, want 1: $out"
+  has "$out" '--leave-stopped needs --cold'
+  [[ ! -s $STUB_CALLS ]] || die_t "it called podman or systemctl:"$'\n'"$(cat "$STUB_CALLS")"
 }
 
 # scripts/restore.sh (a cold volume): the same, before the pre-restore copy.
