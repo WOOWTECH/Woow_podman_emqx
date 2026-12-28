@@ -5,12 +5,12 @@
 | Source | Revision inspected | What it runs |
 |---|---|---|
 | [WOOWTECH/Woow_ha_emqx](https://github.com/WOOWTECH/Woow_ha_emqx/tree/ac986561eec0d0033a542caaf63707c9e7fd23e4/emqx) | `ac986561eec0d0033a542caaf63707c9e7fd23e4` | Add-on 5.9.1, EMQX 5.8.9 |
-| [PaaS Gitea chart](https://git-prod.woowtech.io/woow-paas/woow-paas-charts/src/commit/573e6c471c8f4d2e84bdc80ba959c98f4aed5f08/charts/emqx) | main `573e6c471c8f4d2e84bdc80ba959c98f4aed5f08` | Chart 0.1.11, EMQX 5.8.9 |
+| PaaS chart `charts/emqx` (internal Gitea, not public) | main `573e6c471c8f4d2e84bdc80ba959c98f4aed5f08` | Chart 0.1.11, EMQX 5.8.9 |
 | [WOOWTECH/Woow_k3s_emqx](https://github.com/WOOWTECH/Woow_k3s_emqx) | older chart 2.1.0 | Historical reference; not the current tenant chart |
 
 The Gitea source was retrieved from the Gitea API through a Kubernetes service port-forward on
-cluster1, because the public hostname requires Cloudflare Access. The checked-out chart is in the
-workspace at `research_sources/paas_emqx_source/charts/emqx/` (outside this repo). Cluster1 was
+the PaaS cluster, because the public hostname requires Cloudflare Access. The checked-out chart is in the
+workspace at `research_sources/paas_emqx_source/charts/emqx/` (outside this repo). The cluster was
 queried with its existing kubeconfig and a verified API-server address. Its live StatefulSets were:
 
 | Namespace | Release | Chart | Status |
@@ -42,7 +42,7 @@ The HA add-on exposes raw host-network listeners and supports `env_vars` plus op
 Podman env file accepts non-secret `EMQX_*` overrides and its ngrok container is opt-in. HA's legacy
 `admin/public` and anonymous defaults were intentionally not carried into the Podman deployment.
 
-## Verification on `woowtechopenclaw`
+## Verification on the reference machine
 
 - Installed new rootless Quadlet units and generated a fresh data volume, node cookie and passwords.
   The prior Oct 31 deployment had no current Podman volume or secrets. The Sept 14 archives remain
@@ -62,9 +62,9 @@ Podman env file accepts non-secret `EMQX_*` overrides and its ngrok container is
   files; the backup writer was fixed and the rehearsal rerun successfully.
 - The optional ngrok image and Quadlet rendered; a deliberately invalid dummy token was exercised
   without a public tunnel. This does **not** prove an internet tunnel or remote MQTT delivery.
-- The fresh broker was bound to the host's wired LAN address `192.168.2.46`. UFW was configured to
-  allow ports 18083, 1883, 8083, 8883 and 8084 only from `192.168.2.0/24` on `enp3s0`. A separate
-  HAOS machine at `192.168.2.121` then received Dashboard HTTP 200 and completed a TCP connection
+- The fresh broker was bound to the host's wired LAN address `192.0.2.10`. UFW was configured to
+  allow ports 18083, 1883, 8083, 8883 and 8084 only from `192.0.2.0/24` on `enp3s0`. A separate
+  HAOS machine at `192.0.2.20` then received Dashboard HTTP 200 and completed a TCP connection
   to MQTT port 1883. The full 16-check smoke test passed again on the LAN bind.
 
 The dashboard password is an environment-type Podman secret, and `podman inspect` exposes that value
