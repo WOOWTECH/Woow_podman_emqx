@@ -74,3 +74,33 @@ jobs:
       # fake tcp:ngrok listener: the tunnel opens only while clients without valid MQTT credentials are refused.
       - name: ngrok tunnel guard
         run: python3 -m unittest discover -s tests -p 'test_ngrok_guard.py' -v
+
+  listener-gate:
+    name: Start gate of the MQTT listeners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck and Erlang (erlang-base, Ubuntu archive)
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q shellcheck erlang-base
+          shellcheck --version | sed -n 2p
+          erl -noshell -eval 'io:format("Erlang/OTP ~s~n", [erlang:system_info(otp_release)]), halt().'
+
+      # config/ is outside the vendored shellcheck step (scripts/**/*.sh tests/*.sh).
+      - name: shellcheck the start gate
+        run: shellcheck config/listener-gate.sh
+
+      # config/listener-gate.sh (emqx.service's ExecStartPost=) against a podman stand-in: retries, time bounds, the
+      # failures that fail the start after a listener stop.
+      - name: The start gate against a podman stand-in
+        run: tests/listener-gate.sh
+
+      # The gate's Erlang call on a plain Erlang VM with stand-ins for EMQX's hooks, listeners and applications: it
+      # waits for authentication and authorization, then opens; the other emqx eval calls of the package parse.
+      - name: The start gate's Erlang call against stand-in EMQX modules
+        run: tests/listener-gate-erlang.sh

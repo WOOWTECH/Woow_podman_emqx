@@ -9,6 +9,8 @@
 # smoke fails, the saved units are put back, the broker is restarted on the previous image, and the
 # script exits non-zero. Data written by a newer EMQX is not rolled back automatically: restore the
 # pre-upgrade backup with scripts/restore.sh if a major-version upgrade has to be undone.
+# With --cold the new images are pulled first and the broker stays stopped from the cold copy until
+# install.sh starts it under the new units (no start under the old ones in between).
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -17,12 +19,12 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=common.sh
 . "$REPO/scripts/common.sh"
 
-backup_args=() no_backup=0
+backup_args=() no_backup=0 cold=0
 while (($#)); do
   case $1 in
-    --cold) backup_args+=(--cold) ;;
+    --cold) backup_args+=(--cold) cold=1 ;;
     --no-backup) no_backup=1 ;;
-    -h | --help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,13p' "$0"; exit 0 ;;
     *) ql_die "unknown option $1 (see --help)" ;;
   esac
   shift
@@ -33,15 +35,48 @@ ql_preflight "$PODMAN_MIN"
 [[ -f $ENV_FILE ]] || ql_die "$ENV_FILE does not exist: run scripts/install.sh first"
 ql_lock "$APP"
 snap=$(app_new_backup_dir upgrade)
-if ((no_backup == 0)); then
-  data=$("$REPO/scripts/backup.sh" "${backup_args[@]}") || ql_die "backup failed; nothing was changed"
-  ql_info "pre-upgrade data backup: $data"
-fi
-app_snapshot "$snap/units"
+# the images that run now (before a cold backup stops their containers, which Quadlet then removes)
 : >"$snap/images.txt"
 for container in woow-emqx woow-emqx-entrance woow-emqx-ngrok; do
   podman inspect --format '{{.Name}} {{.ImageName}} {{.Image}}' "$container" >>"$snap/images.txt" 2>/dev/null || true
 done
+# start_stopped: start again the units that ran before the cold backup and do not run when this script ends (it
+# ended before install.sh started them); in the background, under whichever units are installed by then
+# shellcheck disable=SC2317 # run by the cleanup hook (ql_cleanup cold_start)
+start_stopped() {
+  local u state
+  for u in "${cold_units[@]}"; do
+    state=$(systemctl --user is-active "$u" 2>/dev/null) || true
+    case $state in
+      active | activating | reloading | refreshing) ;;
+      *) if systemctl --user start --no-block "$u"; then
+           ql_warn "started $u again (it was stopped for the cold backup): systemctl --user status $u"
+         else
+           ql_warn "could not start $u again (it was stopped for the cold backup): systemctl --user start $u"
+         fi ;;
+    esac
+  done
+}
+if ((no_backup == 0)); then
+  if ((cold)); then
+    # The cold backup stops the broker, and install.sh below starts it under the new units; a start under the
+    # installed units in between (they can predate the start gate of the MQTT listeners, which then open while the
+    # broker boots, before authentication is ready) is left out: --leave-stopped. Pull the new images first, so
+    # that the broker is not down for a pull; if this script ends before install.sh started the units, start_stopped
+    # starts them again.
+    ql_pull_images "$REPO/quadlet"
+    [[ ! -f $HOME/.config/containers/systemd/emqx-ngrok.container ]] || ql_pull_images "$REPO/quadlet/optional"
+    cold_units=()
+    for u in emqx.service emqx-entrance.service emqx-ngrok.service; do
+      if systemctl --user is-active --quiet "$u"; then cold_units+=("$u"); fi
+    done
+    ql_cleanup cold_start start_stopped
+    backup_args+=(--leave-stopped)
+  fi
+  data=$("$REPO/scripts/backup.sh" "${backup_args[@]}") || ql_die "backup failed; nothing was changed"
+  ql_info "pre-upgrade data backup: $data"
+fi
+app_snapshot "$snap/units"
 
 if "$REPO/scripts/install.sh" --no-smoke && "$REPO/tests/smoke.sh" --since "$started"; then
   ql_info "upgrade complete (unit snapshot: $snap)"
