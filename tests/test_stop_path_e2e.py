@@ -418,7 +418,9 @@ class FleetTest(unittest.TestCase):
             self.assertGreater(t['anonymous_refused'], 0)
             accepted = e2e.accepted_times(status)
             self.assertEqual(len(accepted), t['wrong_password_accepted'] + t['anonymous_accepted'])
-            self.assertTrue(all(door <= x <= door_closed + 0.1 for x in accepted), (door, door_closed, accepted))
+            # accepted_at is kept to the millisecond (rounded): a login accepted within half a millisecond of the door's
+            # opening can round to just before it
+            self.assertTrue(all(door - 0.001 <= x <= door_closed + 0.1 for x in accepted), (door, door_closed, accepted))
             for c in data['clients']:
                 if c['kind'] in ('churn', 'hold'):
                     self.assertEqual(c['accepted_at'], [])
@@ -622,22 +624,28 @@ class GateWindowTest(unittest.TestCase):
         self.assertEqual((res['gate_windows'], res['gate_window_s_median'], res['gate_window_s_max'],
                           res['gate_opens_then_stopped']), (1, 0.65, 0.65, 1))
         self.assertEqual(res['hook_stops'], 1)
-        self.assertEqual(res['hook_from_stopping_s_max'], 0.01)
+        self.assertEqual(res['first_hook_us'], 205010000)
         self.assertEqual(res['first_mqtt_listener_us'], 103000000)
         later = e2e.count(self.journal(), [], {}, since_us=int(150 * 1e6))
         self.assertEqual((later['gate_windows'], later['gate_opens_then_stopped'], later['first_mqtt_listener_us']),
                          (0, 1, 203000000))
 
-    def test_the_hook_line_may_come_before_systemds_stopping(self):
-        lines = [
-            entry(200, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
-            entry(202, 'EMQX 5.8.9 is running now!'),
-            entry(203, 'Listener tcp:default on 0.0.0.0:1883 started.'),
-            entry(204.996, e2e.HOOK_STOPPED + " before the broker's own shutdown: {stopped,[{'tcp:default',ok}]}"),
-            entry(205, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
-        ]
-        res = e2e.count(e2e.parse_journal('\n'.join(lines)), [], {})
-        self.assertEqual((res['hook_stops'], res['hook_from_stopping_s_max']), (1, -0.004))
+    def test_a_stop_while_activating_without_a_stopping_message(self):
+        # systemd logs no 'Stopping' for a stop of a unit that is still activating: the open counts as stopped at the
+        # unit's 'Failed with result', its 'Stopped', or the next 'Starting'
+        for end in (entry(205.5, "emqx.service: Failed with result 'signal'."),
+                    entry(205.6, 'Stopped emqx.service - Woow EMQX MQTT broker.', e2e.MSG_STOPPED),
+                    entry(300, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING)):
+            lines = [
+                entry(200, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+                entry(202, 'EMQX 5.8.9 is running now!'),
+                entry(203, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+                entry(204.996, e2e.HOOK_STOPPED + " before the broker's own shutdown: {stopped,[{'tcp:default',ok}]}"),
+                end,
+            ]
+            res = e2e.count(e2e.parse_journal('\n'.join(lines)), [], {})
+            self.assertEqual((res['hook_stops'], res['first_hook_us'], res['gate_windows'],
+                              res['gate_opens_then_stopped']), (1, 204996000, 0, 1), end)
 
     def test_count_reads_a_container_log_capture(self):
         with tempfile.TemporaryDirectory() as d:
@@ -677,6 +685,7 @@ class GateWindowTest(unittest.TestCase):
             c.append({'label': 'stop-after-open-' + label, 'journal_mqtt-password': leak,
                       'container_log_mqtt-password': leak, 'authn_crash_lines': leak, 'probe_accepted_total': 0,
                       'hook_stops': hooks, 'gate_opens': 1, 'container_log_running_now': 1,
+                      'first_hook_us': int((1001.012 + i * 100) * 1e6) if hooks else None,
                       'first_mqtt_listener_us': int((1000 + i * 100) * 1e6) if opened else None})
             t.append({'label': label, 'variant': variant, 'offset_s': 0.5, 't0': 995 + i * 100,
                       't_seen': 1000.4 + i * 100, 't_stop': 1001 + i * 100, 't_end': 1002.75 + i * 100,
@@ -697,6 +706,9 @@ class GateWindowTest(unittest.TestCase):
             rows = e2e.window_rows(e2e.load_jsonl(counts), e2e.load_jsonl(timing), 'before')
             self.assertEqual([r['label'] for r in rows], ['before-0', 'before-1'])
             self.assertEqual((rows[0]['stop_after_open_s'], rows[0]['stop_s'], rows[0]['in_window']), (1.0, 1.75, 1))
+            self.assertIsNone(rows[0]['hook_after_stop_s'])  # no hook line in the before variant
+            rows = e2e.window_rows(e2e.load_jsonl(counts), e2e.load_jsonl(timing), 'fixed')
+            self.assertEqual(rows[0]['hook_after_stop_s'], 0.012)
 
     def test_window_checks(self):
         with tempfile.TemporaryDirectory() as d:

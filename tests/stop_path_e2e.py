@@ -618,11 +618,13 @@ def gate_windows(entries):
     """The moment between the start gate's open and systemd marking emqx.service active, per open: from the first
     'Listener ... started.' of an MQTT listener after 'is running now!' (a start through the gate opens them only
     then) to systemd's 'Started ...' of the unit, in seconds. An open that a stop of the unit follows before that
-    (a stop while it was still activating) is counted apart. Returns (windows, opens then stopped)."""
+    (a stop while it was still activating; systemd logs no 'Stopping' for it, so the unit's 'Stopped', its 'Failed with
+    result' or the next 'Starting' ends it too) is counted apart. Returns (windows, opens then stopped)."""
     out, stopped, up, open_at = [], 0, False, None
     for e in entries:
         msg = e['msg']
         if is_unit_msg(e, MSG_STARTING, 'Starting'):
+            stopped += open_at is not None
             up, open_at = False, None
         elif 'is running now!' in msg:
             up, open_at = True, None
@@ -633,7 +635,8 @@ def gate_windows(entries):
                 out.append(round((e['t'] - open_at) / 1e6, 3))
             # from here on the unit is active: a listener that starts now is no open of the gate
             up, open_at = False, None
-        elif is_unit_msg(e, MSG_STOPPING, 'Stopping'):
+        elif (is_unit_msg(e, MSG_STOPPING, 'Stopping') or is_unit_msg(e, MSG_STOPPED, 'Stopped')
+              or msg.startswith('emqx.service: Failed with result')):
             stopped += open_at is not None
             up, open_at = False, None
     return out, stopped
@@ -685,12 +688,10 @@ def count(entries, log_lines, values, since_us=0, accepted_at=()):
     res['gate_opens_then_stopped'] = gw_stopped
     # the gate's SIGTERM hook: in the journal (the broker's output reaches it) and in the container log
     res['hook_stops'] = sum(1 for e in window if e['msg'].startswith(HOOK_STOPPED))
-    # how far the hook's line is from systemd's 'Stopping' of the same stop (systemd logs 'Stopping' only after it has
-    # sent the SIGTERM, so the hook's line may come first): the SIGTERM reached the broker at once (conmon passes it on)
-    stopping = [e['t'] for e in window if is_unit_msg(e, MSG_STOPPING, 'Stopping')]
-    deltas = [min((round((e['t'] - t) / 1e6, 3) for t in stopping), key=abs)
-              for e in window if e['msg'].startswith(HOOK_STOPPED) and stopping]
-    res['hook_from_stopping_s_max'] = max(deltas, key=abs) if deltas else None
+    # when the hook spoke first (phase stop-after-open compares it with the moment the stop was asked for: systemd logs
+    # no 'Stopping' for a stop of a unit that is still activating)
+    hooks = [e['t'] for e in window if e['msg'].startswith(HOOK_STOPPED)]
+    res['first_hook_us'] = hooks[0] if hooks else None
     res['container_log_hook_stops'] = sum(1 for line in log_lines if line.startswith(HOOK_STOPPED))
     res['container_log_lines'] = len(log_lines)
     res['container_log_running_now'] = sum(1 for line in log_lines if 'is running now!' in line)
@@ -780,6 +781,8 @@ def window_rows(counts, timing, variant):
         opened = c.get('first_mqtt_listener_us')
         r['stop_after_open_s'] = None if opened is None else round(t['t_stop'] - opened / 1e6, 2)
         r['stop_s'] = round(t['t_end'] - t['t_stop'], 2)
+        hook = c.get('first_hook_us')
+        r['hook_after_stop_s'] = None if hook is None else round(hook / 1e6 - t['t_stop'], 3)
         r['in_window'] = int(t.get('state_at_stop') == 'activating/start-post' and opened is not None
                              and c.get('gate_opens', 0) >= 1 and (r['stop_after_open_s'] or 0) >= 0)
         rows.append(r)
@@ -826,7 +829,7 @@ def cmd_window(a):
               f'in the container log {r.get("container_log_mqtt-password")}; wrong password '
               f'{r.get("journal_wrong-password")}; hook crash lines {r.get("authn_crash_lines")}; logins that must fail '
               f'accepted {r.get("probe_accepted_total")}; SIGTERM hook {r.get("hook_stops")} (its line '
-              f'{r.get("hook_from_stopping_s_max")} s from systemd\'s Stopping)')
+              f'{r["hook_after_stop_s"]} s after the stop was asked for)')
     if a.check:
         ok, why = window_check(rows, a.check)
         print(f'{a.variant} {a.check}: {why}')
