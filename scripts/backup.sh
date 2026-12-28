@@ -48,7 +48,14 @@ if ((cold)); then
   units=(emqx.service)
   if systemctl --user is-active --quiet emqx-entrance.service; then units+=(emqx-entrance.service); fi
   if systemctl --user is-active --quiet emqx-ngrok.service; then units+=(emqx-ngrok.service); fi
-  systemctl --user stop emqx.service
+  # The installed unit can be older than the listener stop in its stop path (scripts/upgrade.sh --cold takes this
+  # backup before it installs the new units): stop the listeners here first, so no client logs in while it stops.
+  broker=$(app_broker_id)
+  app_stop_listeners
+  if ! systemctl --user stop emqx.service; then
+    app_listeners_back "$broker" || true
+    ql_die "could not stop emqx.service for the cold copy (the logical export is in $dest)"
+  fi
   start_again() { systemctl --user start "${units[@]}" || ql_warn "could not start ${units[*]} again"; }
   # a hook, not `trap ... EXIT`, which would replace the handler ql_lock armed
   ql_cleanup restart start_again

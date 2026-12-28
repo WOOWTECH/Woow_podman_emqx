@@ -256,6 +256,21 @@ If step 3 or 4 fails, it puts the previous units back and restarts the broker on
 Data that a newer EMQX has already migrated is not rolled back automatically. Restore the pre-upgrade
 backup with `restore.sh` if you have to go back across a major version.
 
+Every stop of the broker first stops its MQTT listeners, so that no client can log in while EMQX shuts
+down. EMQX 5.8.9 otherwise writes the password of a client that logs in during the shutdown to the
+journal. The unit does it in its stop path (`ExecStop=` in `quadlet/emqx.container`): a restart by
+`install.sh` or `upgrade.sh`, `systemctl --user stop` or `restart`, a shutdown. The scripts that can
+stop the broker while an older unit is still installed do it themselves first (`app_stop_listeners`):
+the cold backup that `upgrade.sh --cold` takes before it installs the new units, `restore.sh` of a
+data volume, `uninstall.sh`, the rollback above, and the cutover of `migrate-legacy.sh`, which stops
+the legacy container with `podman stop`. When such a stop or restart fails and the broker still runs,
+they open its listeners again, so that it keeps serving. Stop or restart the broker only through
+`systemctl --user` or these scripts: `podman stop` or `podman restart woow-emqx`, for example from a
+container UI, bypasses the listener stop. The smoke test's A8 counts the broker's journal from the
+start of the current broker run, or from the start of `install.sh` or `upgrade.sh` when that is
+earlier: a password logged by their restart still fails the upgrade, while one that an earlier run
+left behind is a WARN until the journal rotates.
+
 ## Backup and restore
 
 ```bash
@@ -283,6 +298,12 @@ scripts/uninstall.sh --purge         # also delete volumes, network, secrets and
 
 `--purge` is the only command that deletes data, and it takes a final backup of the data volume and
 the env file first. Images and backups are never deleted.
+
+`uninstall.sh` stops the MQTT listeners first only when its unit stop stops this package's broker:
+the units were installed by this package, `emqx.service` is active and runs the `woow-emqx`
+container. Another container named `woow-emqx`, for example a compose-era broker on a host without
+these units, keeps its listeners. When this package's broker still runs after the unit stop, it gets
+its listeners back, and `--purge` stops before it deletes anything.
 
 ## Migrating an existing compose deployment
 
@@ -380,6 +401,9 @@ scripts/lib/             vendored quadlet-lib (do not edit; CI checks its hash) 
 scripts/settings.py      entry point of the Cockpit settings page (runs scripts/lib/woow_app_settings.py); fields in config/settings.json
 tests/dryrun.sh          render + Quadlet 4.9.3 dry-run + systemd-analyze verify (CI and local)
 tests/smoke.sh           post-install checks on a host
+tests/smoke-a8.sh        A8's journal window (the current broker run, --since), against stand-ins (CI)
+tests/stop-listeners.sh  the listener stop before the broker stops: the unit line and app_stop_listeners (CI)
+tests/stop-path-e2e.sh   the stop path under MQTT load, really run on throwaway GitHub runners (stop-path-e2e.yml)
 tests/lint-repo.sh       credential scan, compose removal, README and EMQX invariants (CI)
 tests/rollback-model.sh  the rollback model and the adoption proof, against tests/shims (CI)
 tests/shims/             podman and systemctl doubles; no container is ever created
@@ -397,7 +421,8 @@ Development checks, all static, no containers: `bash tests/dryrun.sh`,
 |---|---|
 | `install.sh` says a container exists and is not managed | Stop whatever runs it (compose, a hand-written unit), then use the printed `podman rename`, or remove it (see migration). |
 | `emqx.service` fails right after install | `journalctl --user -u emqx.service -n 100` and `podman logs woow-emqx`. A port in use shows up here: check `ss -tlnp`. |
-| After a reboot `emqx.service` keeps failing, and its log says `has dependent containers which must be removed before it` (exit 125) | A stop that never finished left `woow-emqx-entrance` or `woow-emqx-ngrok` behind. Current units remove them before the broker starts; on an older install run `scripts/upgrade.sh` once. On Ubuntu the user manager gets only 5 s to stop at shutdown (`/usr/lib/systemd/system/user@.service.d/timeout.conf`), while EMQX takes up to 30 s to flush its database: a drop-in with `TimeoutStopSec=180` in `/etc/systemd/system/user@<uid>.service.d/` gives it time. |
+| After a reboot `emqx.service` keeps failing, and its log says `has dependent containers which must be removed before it` (exit 125) | A stop that never finished left `woow-emqx-entrance` or `woow-emqx-ngrok` behind. Current units remove them before the broker starts; on an older install run `scripts/upgrade.sh` once. On Ubuntu the user manager gets only 5 s to stop at shutdown (`/usr/lib/systemd/system/user@.service.d/timeout.conf`), while EMQX takes up to 30 s to flush its database: a drop-in with `TimeoutStopSec=180` in `/etc/systemd/system/user@<uid>.service.d/` gives it time. The listener stop that runs first takes a few seconds (at most 25 s) and fits in the same budget. |
+| `upgrade.sh` rolls back with `FAIL A8 the MQTT password appears in ...` | EMQX 5.8.9 wrote a client's password to the journal because the client logged in while the broker stopped. Units without the listener stop let this happen at every restart. `scripts/upgrade.sh` to this version installs the listener stop; password lines of earlier broker runs are then a WARN (they stay in the journal until it rotates: change the MQTT password if others can read the journal). A FAIL for the current run means the broker stopped without stopping its listeners first: `systemctl --user cat emqx.service` must show the `ExecStop=` line with `emqx_listeners:stop_listener`, and the broker must be stopped or restarted through `systemctl --user`, not with `podman stop` or `podman restart`. |
 | Dashboard login fails on an adopted volume | The admin password lives in the data volume. The secret only matters on an empty volume. |
 | MQTT clients get "not authorised" | Anonymous access is off. Use a user from the built-in database (Dashboard > Authentication). |
 | Units are gone after logout or reboot | `loginctl show-user $USER -p Linger` must say `yes`. |

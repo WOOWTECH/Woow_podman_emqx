@@ -40,6 +40,21 @@ jobs:
       - name: smoke.sh A4 (--keep-dashboard-password / --skip-dashboard-login)
         run: tests/smoke-a4.sh
 
+      # tests/smoke-a8.sh drives the real tests/smoke.sh against stand-ins whose journal keeps a time per line: A8 counts
+      # the current broker run (or --since, when earlier), a password of an earlier run is a WARN.
+      - name: smoke.sh A8 (the journal of the current broker run, --since)
+        run: tests/smoke-a8.sh
+
+      # tests/stop-listeners.sh drives scripts/common.sh app_stop_listeners (the listener stop before upgrade.sh's
+      # rollback restarts the saved units) against a podman stand-in: the unit's ExecStop= call, bounded, never fatal.
+      - name: Listener stop before the broker stops (bounded, never fatal)
+        run: tests/stop-listeners.sh
+
+      # The helpers of the stop-path run under load (.github/workflows/stop-path-e2e.yml): masking line by line, the
+      # MQTT clients against a stand-in broker in the same process, the in-process counts, the scrub of the results.
+      - name: Helpers of the stop-path run under load
+        run: python3 tests/test_stop_path_e2e.py
+
   ngrok-guard:
     runs-on: ubuntu-24.04
     steps:

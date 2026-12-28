@@ -43,6 +43,8 @@ while (($#)); do
 done
 [[ -z $ngrok ]] || sets+=("WOOW_EMQX_NGROK=$ngrok")
 dry=${QL_DRY_RUN:-0}
+# tests/smoke.sh's A8 counts the broker's journal from here on, too (a restart below must not log a password).
+started=$(date +%s.%6N)
 
 # ---- 1. host preflight ------------------------------------------------------------------------
 ql_preflight "$PODMAN_MIN"
@@ -179,7 +181,7 @@ dash_port=$(ql_env_get WOOW_EMQX_PORT_DASHBOARD)
 ql_wait_http "http://$host:$dash_port/" '200' 120 || ql_die "the dashboard does not answer on $host:$dash_port"
 app_env_record
 if ((no_smoke == 0)); then
-  if ! "$REPO/tests/smoke.sh"; then
+  if ! "$REPO/tests/smoke.sh" --since "$started"; then
     if [[ $with_ngrok == 1 ]]; then
       systemctl --user stop emqx-ngrok.service || true
       ql_warn "stopped emqx-ngrok.service: the broker must not be tunneled while a smoke check fails"

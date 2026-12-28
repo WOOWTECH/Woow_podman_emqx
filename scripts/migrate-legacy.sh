@@ -129,18 +129,37 @@ set_dashboard_password() {
 # =============================================================================================
 # 6. rollback
 # =============================================================================================
+# rollback_listeners_back <id>: on the way out of --rollback (a hook: every exit, also a failure): the broker whose MQTT
+# listeners the rollback stopped gets them back if it still runs, so that it keeps serving its clients. Nothing to do
+# once that broker is gone (its unit stop stopped it, or the leftover removal below removed it) or was replaced.
+rollback_listeners_back() {
+  app_listeners_back "$1" \
+    || ql_warn "woow-emqx still runs with MQTT listeners stopped: stop it, or open them with podman exec woow-emqx emqx ctl listeners start <id> (emqx ctl listeners lists them)"
+}
+
 rollback() {
-  local status sfx bk c port
+  local status sfx bk c port broker
   status=$(state_get STATUS) sfx=$(state_get SUFFIX) bk=$(state_get BACKUP)
   [[ $status == cutover || $status == "done" ]] || ql_die "nothing to roll back (migration status: ${status:-none})"
   app_confirm ROLLBACK "$yes" "--rollback removes the EMQX Quadlet units and brings the legacy container back"
   ql_info "stopping and removing the Quadlet units (both volumes, the network and the secrets are kept)"
+  # The installed unit can be older than the listener stop in its stop path (a cutover made by an older checkout): when
+  # the unit stop below stops this package's broker (app_unit_broker_id), its MQTT listeners are stopped first. Any
+  # other running woow-emqx, which that unit stop does not stop, keeps them. If the rollback ends while that broker
+  # still runs (its unit stop failed and nothing below removed it), it gets them back (the hook above).
+  broker=$(app_unit_broker_id)
+  if [[ -n $broker ]]; then
+    app_stop_listeners
+    ql_cleanup listeners_back rollback_listeners_back "$broker"
+  fi
   ql_uninstall_units "$APP"
   rm -f -- "$APP_STATE_DIR/applied-env.sha256"
   for c in "${LEGACY_CONTAINERS[@]}"; do
     if podman container exists "$c"; then
       [[ $(podman inspect --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' "$c") == "$UNIT" ]] \
         || ql_die "container $c exists and is not a Quadlet leftover; resolve it by hand"
+      # When this is the broker whose listeners were stopped above (its unit stop left it running), it is removed with
+      # them still stopped: the hook finds it gone and gives nothing back.
       podman rm -f "$c" >/dev/null
     fi
   done
@@ -369,7 +388,14 @@ app_confirm MIGRATE "$yes" "the cutover stops the MQTT broker for about a minute
 ql_info "step 3/5: stopping the legacy broker, cold export, retiring it ($STRATEGY)"
 state_set STATUS cutover
 DOWN_FROM=$(now_s)
-podman stop -t 60 "$container" >/dev/null || ql_die "could not stop $container"
+# No unit stops the legacy broker, so no unit stops its MQTT listeners first: do it here, so that no client logs in
+# while it shuts down (EMQX 5.8.9 logs the password of such a client). If the stop fails, it serves again.
+legacy_id=$(app_broker_id "$container")
+app_stop_listeners "$container"
+if ! podman stop -t 60 "$container" >/dev/null; then
+  app_listeners_back "$legacy_id" "$container" || true
+  ql_die "could not stop $container"
+fi
 ! running "$container" || ql_die "$container is still running"
 ql_backup_volume "$DATA_VOLUME" "$bk" >/dev/null
 ql_backup_volume "$LOG_VOLUME" "$bk" >/dev/null

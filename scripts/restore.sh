@@ -67,7 +67,14 @@ case ${archive##*/} in
     if systemctl --user is-active --quiet emqx-entrance.service; then units+=(emqx-entrance.service); fi
     if systemctl --user is-active --quiet emqx-ngrok.service; then units+=(emqx-ngrok.service); fi
     pre=$(app_new_backup_dir pre-restore)
-    systemctl --user stop emqx.service
+    # The installed unit can be older than the listener stop in its stop path (a restore after a rolled-back upgrade):
+    # stop the listeners here first, so no client logs in while the broker stops.
+    broker=$(app_broker_id)
+    app_stop_listeners
+    if ! systemctl --user stop emqx.service; then
+      app_listeners_back "$broker" || true
+      ql_die "could not stop emqx.service; nothing was restored"
+    fi
     ql_backup_volume woow_emqx_data "$pre" >/dev/null
     app_backup_secrets "$pre"
     app_checksums "$pre"

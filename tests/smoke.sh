@@ -3,7 +3,7 @@
 # and upgrade.sh call it too). Read-only apart from throwaway MQTT client containers
 # (eclipse-mosquitto, pinned) and a retained test message that is cleared again.
 #
-#   tests/smoke.sh [--quick] [--no-mqtt] [--skip-dashboard-login]
+#   tests/smoke.sh [--quick] [--no-mqtt] [--skip-dashboard-login] [--since T]
 #
 #   --quick                units, health, published ports, dashboard login and entrance routes
 #   --no-mqtt               skip the MQTT client checks (hosts that cannot pull the client image)
@@ -14,6 +14,15 @@
 #                           login with the *generated* woow-emqx-dashboard-password secret is expected
 #                           to fail and is not a sign the cutover is broken. Dashboard reachability is
 #                           still proved earlier, by install.sh's own http wait and by A1/A2 here.
+#   --since T               A8 also counts the emqx.service journal since T (seconds since the epoch, a fraction
+#                           allowed: date +%s.%6N) when T is before the current broker run started. install.sh
+#                           and upgrade.sh pass the moment they started, so a password logged while they
+#                           restarted the broker still fails A8.
+#
+# A8 counts the journal of the current broker run only (from the start of the current emqx.service invocation, or from
+# --since when that is earlier). A password that an earlier run wrote to the journal stays there until the journal
+# rotates (EMQX 5.8.9 logged it when a client connected while a unit without the listener stop stopped the broker);
+# it is reported as a WARN, so that it cannot fail every later smoke test and roll back every upgrade.
 #
 # A Home Assistant import (the Cockpit's) leaves the marker woow-ha-import.json in the data volume: its Dashboard
 # accounts, authentication, ACL file and MQTT accounts are then Home Assistant's on purpose, so A4 and A5/A6/A10 are
@@ -31,13 +40,32 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 export QL_LOG_PREFIX=smoke
 MOSQUITTO_IMAGE=docker.io/library/eclipse-mosquitto:2.0.22@sha256:212f89e1eaeb2c322d6441b64396e3346026674db8fa9c27beac293405c32b3c
 
-quick=0 mqtt=1 skip_dash_login=0
+# epoch_us <seconds since the epoch, a fraction allowed>: the same moment in microseconds since the epoch
+epoch_us() {
+  [[ $1 =~ ^([0-9]{1,11})(\.([0-9]+))?$ ]] || return 1
+  local frac="${BASH_REMATCH[3]}000000"
+  printf '%s%s' "${BASH_REMATCH[1]}" "${frac:0:6}"
+}
+# run_start_us: when the current run of emqx.service began (the unit left the inactive state), in microseconds since
+# the epoch; empty when systemd cannot say (the unit never ran)
+run_start_us() {
+  local ts
+  ts=$(systemctl --user show -p InactiveExitTimestamp --value --timestamp=us+utc emqx.service 2>/dev/null) || return 0
+  [[ -n $ts && $ts != n/a ]] || return 0
+  date -u -d "$ts" +%s%6N 2>/dev/null || true
+}
+
+quick=0 mqtt=1 skip_dash_login=0 since_us=''
 while (($#)); do
   case $1 in
     --quick) quick=1 ;;
     --no-mqtt) mqtt=0 ;;
     --skip-dashboard-login) skip_dash_login=1 ;;
-    -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
+    --since)
+      (($# >= 2)) || ql_die "--since needs a time in seconds since the epoch"
+      since_us=$(epoch_us "$2") || ql_die "--since $2: expected seconds since the epoch, for example from date +%s.%6N"
+      shift ;;
+    -h | --help) sed -n '2,32p' "$0"; exit 0 ;;
     *) ql_die "unknown option $1 (see --help)" ;;
   esac
   shift
@@ -204,24 +232,40 @@ if [[ $perm == '400 emqx' ]]; then pass "A7 bootstrap CSV is 0400 emqx"; else fa
 rw=$(podman inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/emqx/etc/base.hocon"}}{{.RW}}{{end}}{{end}}' woow-emqx 2>/dev/null || true)
 if [[ $rw == false ]]; then pass "A7 base.hocon is mounted read-only"; else fail "A7 base.hocon mount RW=${rw:-missing}"; fi
 
-# A8 secret hygiene: compared in-process, nothing is printed
+# A8 secret hygiene: compared in-process, nothing is printed. The journal part is the current broker run (see the
+# header): from the start of the current emqx.service invocation, or from --since when that is earlier. When systemd
+# cannot say when the run started, the whole journal counts.
 inspect=$(podman inspect woow-emqx 2>/dev/null || true)
-journal=$(journalctl --user -u emqx.service -o cat --no-pager 2>/dev/null || true)
 logs=$(podman logs --tail 2000 woow-emqx 2>&1 || true)
+win_us=$(run_start_us)
+if [[ -n $win_us && -n $since_us ]] && ((10#$since_us < 10#$win_us)); then win_us=$since_us; fi
+older=''
+if [[ -n $win_us ]]; then
+  win_arg="@$((10#$win_us / 1000000)).$(printf '%06d' $((10#$win_us % 1000000)))"
+  window="the emqx.service journal since $(date -u -d "@$((10#$win_us / 1000000))" '+%F %T') UTC"
+  journal=$(journalctl --user -u emqx.service -o cat --no-pager --since "$win_arg" 2>/dev/null || true)
+  older=$(journalctl --user -u emqx.service -o cat --no-pager --until "$win_arg" 2>/dev/null || true)
+else
+  window="the whole emqx.service journal (the start of the current broker run is unknown)"
+  journal=$(journalctl --user -u emqx.service -o cat --no-pager 2>/dev/null || true)
+fi
 leak=0
 if [[ -n $mqtt_pw && ( $inspect == *"$mqtt_pw"* || $journal == *"$mqtt_pw"* || $logs == *"$mqtt_pw"* ) ]]; then
-  fail "A8 the MQTT password appears in podman inspect, the journal or the container log"
+  fail "A8 the MQTT password appears in podman inspect, $window or the container log"
   leak=1
 fi
 if [[ -n $dash_pw && ( $journal == *"$dash_pw"* || $logs == *"$dash_pw"* ) ]]; then
-  fail "A8 the dashboard password appears in the journal or the container log"
+  fail "A8 the dashboard password appears in $window or the container log"
   leak=1
 fi
 if [[ -n $dash_pw && $inspect == *"$dash_pw"* ]]; then
   warn "A8 podman inspect shows the env-type dashboard secret (podman behaviour; it is only read on first boot)"
 fi
-((leak)) || pass "A8 no secret in the journal, the container log or (for the MQTT password) podman inspect"
-unset dash_pw mqtt_pw inspect journal logs
+if [[ -n $older ]] && { [[ -n $mqtt_pw && $older == *"$mqtt_pw"* ]] || [[ -n $dash_pw && $older == *"$dash_pw"* ]]; }; then
+  warn "A8 a password appears in the emqx.service journal of an earlier broker run (not counted; it stays there until the journal rotates, see README)"
+fi
+((leak)) || pass "A8 no secret in $window, the container log or (for the MQTT password) podman inspect"
+unset dash_pw mqtt_pw inspect journal logs older
 
 if [[ $with_ngrok == 1 ]]; then
   if "$REPO/scripts/ngrok-url.sh" >/dev/null 2>&1; then pass "ngrok tunnel reported its address"; else warn "ngrok tunnel has not reported an address yet"; fi

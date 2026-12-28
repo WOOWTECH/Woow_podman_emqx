@@ -27,6 +27,8 @@ while (($#)); do
   esac
   shift
 done
+# tests/smoke.sh's A8 counts the broker's journal from here on, too (the restarts of this upgrade must not log a password).
+started=$(date +%s.%6N)
 ql_preflight "$PODMAN_MIN"
 [[ -f $ENV_FILE ]] || ql_die "$ENV_FILE does not exist: run scripts/install.sh first"
 ql_lock "$APP"
@@ -41,7 +43,7 @@ for container in woow-emqx woow-emqx-entrance woow-emqx-ngrok; do
   podman inspect --format '{{.Name}} {{.ImageName}} {{.Image}}' "$container" >>"$snap/images.txt" 2>/dev/null || true
 done
 
-if "$REPO/scripts/install.sh" --no-smoke && "$REPO/tests/smoke.sh"; then
+if "$REPO/scripts/install.sh" --no-smoke && "$REPO/tests/smoke.sh" --since "$started"; then
   ql_info "upgrade complete (unit snapshot: $snap)"
   exit 0
 fi
@@ -50,7 +52,18 @@ ql_warn "upgrade failed; rolling back to the units saved in $snap/units"
 app_snapshot_restore "$snap/units" || ql_die "rollback failed: no usable snapshot. Inspect $snap and journalctl --user -u emqx.service"
 units=(emqx.service emqx-entrance.service)
 [[ -f $HOME/.config/containers/systemd/emqx-ngrok.container ]] && units+=(emqx-ngrok.service)
+# The saved units can predate the listener stop in emqx.service's stop path: stop the listeners here first.
+broker=$(app_broker_id)
+app_stop_listeners
 systemctl --user restart "${units[@]}" || true
+# A restart that did not replace the broker left it running with its listeners stopped: open them again, so that it
+# keeps serving its clients as before, and stop here (the rollback did not take effect on the running broker).
+if [[ -n $broker && $(app_broker_id) == "$broker" ]]; then
+  if app_listeners_back "$broker"; then
+    ql_die "upgrade failed, and the rollback could not restart the broker: the broker that ran when the upgrade failed still runs and serves its clients. The saved units are back in place: systemctl --user restart ${units[*]} starts the previous version (journalctl --user -u emqx.service)"
+  fi
+  ql_die "upgrade failed, the rollback could not restart the broker, and its MQTT listeners are stopped: run systemctl --user restart ${units[*]} (journalctl --user -u emqx.service)"
+fi
 if ql_wait_container_healthy woow-emqx 180 && "$REPO/tests/smoke.sh" --quick; then
   ql_die "upgrade failed and was rolled back; the previous version is running again"
 fi

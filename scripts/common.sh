@@ -205,6 +205,77 @@ app_wait_healthy() {
   ql_wait_container_healthy "$1" "$2" || ql_die "$1 did not become healthy; see: journalctl --user -u $3 -n 100"
 }
 
+# The broker's MQTT listeners are stopped right before something stops or replaces the broker, so that no client can
+# log in while it shuts down: EMQX 5.8.9 logs the password of a client that authenticates during its shutdown.
+# quadlet/emqx.container makes the stop call first in its stop path (ExecStop=). The helpers below are for the stops
+# that do not pass that line: a package script that stops or restarts the broker while the installed unit can be older
+# than this checkout (scripts/upgrade.sh takes its cold backup before it installs the new units, and its rollback
+# restarts the saved ones; a restore or an uninstall run from a newer checkout), and the legacy container that
+# scripts/migrate-legacy.sh stops with podman stop. They make the calls of `emqx ctl listeners stop <id>` and
+# `emqx ctl listeners start <id>` for every listener, in one Erlang call each. Runtime only: the configuration keeps
+# every listener enabled, and the next start of the broker opens them again. Each call is bounded like the unit's line
+# (20 s, then SIGKILL after 5 s more), and none is fatal.
+EMQX_STOP_LISTENERS_EVAL='[{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <- emqx_listeners:list()].'
+EMQX_START_LISTENERS_EVAL='[{Id, emqx_listeners:start_listener(Id)} || {Id, #{enable := true, running := false}} <- emqx_listeners:list()].'
+
+# _app_emqx_eval <container> <expression>: one bounded `emqx eval` in the container; prints its result, its status
+_app_emqx_eval() { timeout --kill-after=5 20 podman exec "$1" /opt/emqx/bin/emqx eval "$2" 2>&1; }
+
+# app_broker_id [container]: the ID of the broker container (default woow-emqx) while it runs; nothing otherwise
+app_broker_id() {
+  local state='' id=''
+  read -r state id < <(podman container inspect --format '{{.State.Running}} {{.Id}}' "${1:-woow-emqx}" 2>/dev/null) || true
+  if [[ $state == true ]]; then printf '%s' "$id"; fi
+}
+
+# app_unit_broker_id: the ID of the running woow-emqx when this package's emqx.service runs it, so that a stop of that
+# unit stops it: this package installed the unit (its manifest records emqx.container), the unit is active, and the
+# container carries the unit's PODMAN_SYSTEMD_UNIT label (Quadlet sets it). Nothing otherwise, for example for a
+# compose-era broker of the same name on a host without these units, or a container that outlived its unit.
+app_unit_broker_id() {
+  local id label
+  id=$(app_broker_id)
+  [[ -n $id ]] || return 0
+  grep -qE '/emqx\.container$' "$(app_state_dir)/manifest" 2>/dev/null || return 0
+  label=$(podman container inspect --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' "$id" 2>/dev/null) || return 0
+  [[ $label == emqx.service ]] || return 0
+  systemctl --user is-active --quiet emqx.service || return 0
+  printf '%s' "$id"
+}
+
+# app_stop_listeners [container]: stop the broker's MQTT listeners now. Silent when the broker does not run; under
+# QL_DRY_RUN=1 it only says what it would do. A broker that does not answer only gets a warning: the stop goes on.
+# shellcheck disable=SC2120 # the container is optional (default woow-emqx)
+app_stop_listeners() {
+  local c=${1:-woow-emqx}
+  [[ -n $(app_broker_id "$c") ]] || return 0
+  if [[ ${QL_DRY_RUN:-0} == 1 ]]; then
+    ql_info "[dry-run] would stop the MQTT listeners of $c first"
+  elif _app_emqx_eval "$c" "$EMQX_STOP_LISTENERS_EVAL" >/dev/null; then
+    ql_info "stopped the MQTT listeners of $c first: no client can log in while it stops"
+  else
+    ql_warn "could not stop the MQTT listeners of $c first (the stop goes on)"
+  fi
+  return 0
+}
+
+# app_listeners_back <id> [container]: after app_stop_listeners, when the stop or restart that followed it failed or did
+# not reach the broker: if the broker container with that ID still runs, open its listeners again (every enabled
+# listener that does not run), so that it keeps serving its clients, as it did before. Returns 0 when that broker no
+# longer runs or serves again, 1 when it still runs with a listener stopped. Under QL_DRY_RUN=1 app_stop_listeners
+# stopped nothing, so there is nothing to give back.
+app_listeners_back() {
+  local id=${1:-} c=${2:-woow-emqx} out
+  [[ ${QL_DRY_RUN:-0} != 1 ]] || return 0
+  [[ -n $id && $(app_broker_id "$c") == "$id" ]] || return 0
+  if out=$(_app_emqx_eval "$c" "$EMQX_START_LISTENERS_EVAL") && [[ $out != *error* ]]; then
+    ql_warn "$c was not stopped: it still runs, and its MQTT listeners are open again"
+    return 0
+  fi
+  ql_warn "$c was not stopped: it still runs, and its MQTT listeners could not all be opened again"
+  return 1
+}
+
 # After `podman system reset`, the generated one-shot units can still be
 # active although Podman has lost their resources. Recreate only those missing.
 app_reconcile_resources() {

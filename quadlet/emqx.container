@@ -78,6 +78,19 @@ PodmanArgs=--stop-timeout=30
 # or restart stops the joiners first (PartOf=/After=), so this removes leftovers only; no volume
 # and no other container is touched.
 ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok
+# Stop the MQTT listeners before the broker shuts down, so that no client can log in while it stops.
+# EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that connects
+# in that window crashes the authentication hook, and EMQX logs the failed call with its arguments,
+# the client's password included (newer EMQX releases fix both; see CHANGELOG.md). These are the
+# calls of `emqx ctl listeners` and `emqx ctl listeners stop <id>`, made in one Erlang call: runtime
+# only, the configuration keeps every listener enabled and the next start opens them again.
+# "-" and the time bound (20 s, then SIGKILL after 5 s more) make sure that a listener stop that
+# fails or hangs never blocks the stop itself: Quadlet appends its own ExecStop= (podman rm, which
+# waits up to the 30 s stop timeout above) after this line, and that one always runs. 25 s + 30 s
+# stays under TimeoutStopSec=60 and under the 180 s shutdown budget of the README's drop-in.
+# scripts/common.sh (app_stop_listeners) makes the same call where the broker is restarted under
+# units that may not have this line (the rollback of scripts/upgrade.sh).
+ExecStop=-/usr/bin/timeout --kill-after=5 20 /usr/bin/podman exec woow-emqx /opt/emqx/bin/emqx eval "[{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <- emqx_listeners:list()]."
 # A container stopped by systemd is stopped with SIGTERM: an entrypoint that does not
 # trap it exits 143 (128+15), which would leave the unit failed after a clean stop.
 SuccessExitStatus=143
