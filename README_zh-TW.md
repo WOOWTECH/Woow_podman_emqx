@@ -266,11 +266,13 @@ systemd 會再啟動 broker（`Restart=always`）。若在單元仍是 "activati
 會先在 broker 裡裝一個 SIGTERM 掛鉤：收到 SIGTERM 時，它先在 broker 內停掉監聽器，再讓 EMQX 關閉（日誌出現
 `listener-gate: SIGTERM ...`），因此在打開監聽器到單元變成 active 之間的停止，不會再讓 EMQX 在監聽器開著時關閉。
 沒有外力時這段時間很短：在 e2e 執行 [52208535519](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52208535519)
-的三個工作中，各 10 次經由關卡的啟動，從打開時的第一行監聽器訊息到 systemd 的 `Started`，中位數是 0.033、0.057 與
-0.068 秒（最長 0.085 秒）。該執行的 `stop-after-open` 階段用 drop-in（在關卡之後加 `ExecStartPost=/usr/bin/sleep 10`）
-把這段時間撐開，每個工作在其中停止單元 10 次（打開後 0.07 到 4.2 秒）：用加掛鉤之前的關卡（c00b752）時，每次停止都
-在日誌與容器本身的記錄中留下 MQTT 密碼（三個工作分別 161、435 與 182 份，兩處數量相同）；用目前的關卡時一份都沒有
-（也沒有 crash 記錄、沒有接受任何應被拒絕的登入），而且每次停止都由掛鉤先停掉監聽器。等映像本身在節點就緒前拒絕連線
+與 [52211774325](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52211774325) 的三個工作中，各 10 次經由關卡的
+啟動，從打開時的第一行監聽器訊息到 systemd 的 `Started`，每個工作的中位數是 0.033 到 0.084 秒，最長 0.164 秒。這兩次
+執行的 `stop-after-open` 階段用 drop-in（在關卡之後加 `ExecStartPost=/usr/bin/sleep 10`）把這段時間撐開，每個工作在
+其中停止單元 10 次（打開後 0.07 到 4.3 秒）：用加掛鉤之前的關卡（c00b752）時，每次停止都在日誌與容器本身的記錄中
+留下 MQTT 密碼（第一次執行的三個工作分別 161、435 與 182 份，第二次 362、315 與 161 份，兩處數量相同）；用目前的關卡
+時一份都沒有（也沒有 crash 記錄、沒有接受任何應被拒絕的登入），而且每次停止都由掛鉤先停掉監聽器。等映像本身在節點
+就緒前拒絕連線
 （[emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356)、
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)），就可以拿掉這道關卡。
 

@@ -97,14 +97,15 @@
   so that the unit stays activating with the listeners open, and the unit is stopped 0, 0.5, 1, 2 and 4 s after the
   gate's open, twice each, while the clients connect, first with the gate of c00b752 (before the hook), then with this
   one; per stop it counts the password copies in the journal and in the stopped container's own log (captured with
-  `podman logs -f` while it ran). In run 52208535519 all 10 stops per job came in that moment (0.07 to 4.2 s after the
-  first listener line of the open, the unit activating): with the gate of c00b752 every stop left the MQTT password in
-  the journal and in the container log (161, 435 and 182 copies in the jobs from 8cda02b, main 25a2352 and 937ab4b,
-  the same count in both places; 170, 473 and 196 crash lines; 9, 38 and 14 logins that must fail accepted); with this
-  gate 0 copies, 0 crash lines and 0 such logins, and the hook stopped the listeners in 10 of 10 stops per job; the stops
-  took 1.44 to 1.94 s. Without a drop-in the moment from the first listener line of the open to systemd's `Started` was
-  0.033, 0.057 and 0.068 s at the median, at most 0.085 s, over 10 starts through the gate per job. New stand-in cases
-  in `tests/listener-gate.sh` and `tests/listener-gate-erlang.sh`.
+  `podman logs -f` while it ran). In runs 52208535519 and 52211774325 all 10 stops per job came in that moment (0.07 to
+  4.3 s after the first listener line of the open, the unit activating): with the gate of c00b752 every stop left the
+  MQTT password in the journal and in the container log (in the jobs from 8cda02b, main 25a2352 and 937ab4b: 161, 435
+  and 182 copies in the first run, 362, 315 and 161 in the second, the same count in both places; 170, 473 and 196 crash
+  lines and 9, 38 and 14 logins that must fail accepted in the first); with this gate 0 copies, 0 crash lines and 0 such
+  logins, and the hook stopped the listeners in 10 of 10 stops per job; the stops took 1.44 to 2.21 s. Without a
+  drop-in the moment from the first listener line of the open to systemd's `Started` was 0.033 to 0.084 s at the
+  median of a job, at most 0.164 s, over 10 starts through the gate per job and run. New stand-in cases in
+  `tests/listener-gate.sh` and `tests/listener-gate-erlang.sh`.
   `stop-path-e2e.yml` now runs for pull requests to main and pushes to main that change the units, the scripts, the
   configuration, the smoke test, the workflow or its harness, and by hand; its fixed jobs run two at a time.
 - `tests/smoke.sh` A8 counts the emqx.service journal of the current broker run: from the start of the current

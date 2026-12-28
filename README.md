@@ -302,14 +302,16 @@ them, the gate installs a SIGTERM hook in the broker: on SIGTERM it stops the li
 broker, and only then lets EMQX shut down (`listener-gate: SIGTERM ...` in the journal), so that a stop in
 the moment between the open and the unit becoming active no longer shuts EMQX down with them open.
 On its own that moment is short: from the first listener line of the open to systemd's `Started`,
-0.033, 0.057 and 0.068 s at the median (at most 0.085 s) over the 10 starts through the gate of each job
-of e2e run [52208535519](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52208535519). Its phase
+0.033 to 0.084 s at the median of a job and at most 0.164 s, over the 10 starts through the gate of each
+of the three jobs in e2e runs
+[52208535519](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52208535519) and
+[52211774325](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52211774325). Their phase
 `stop-after-open` held it open with a drop-in (`ExecStartPost=/usr/bin/sleep 10` after the gate) and
-stopped the unit in it 10 times per job, 0.07 to 4.2 s after the open: with the gate before the hook
+stopped the unit in it 10 times per job, 0.07 to 4.3 s after the open: with the gate before the hook
 (c00b752) every stop left the MQTT password in the journal and in the container's own log (161, 435 and
-182 copies in the three jobs, the same in both), with this gate none did (no crash line, no login that
-must fail accepted), and the hook stopped the listeners in every stop. The gate goes once the image
-refuses connections until the node is ready
+182 copies in the three jobs of the first run, 362, 315 and 161 in the second, the same in both places),
+with this gate none did (no crash line, no login that must fail accepted), and the hook stopped the
+listeners in every stop. The gate goes once the image refuses connections until the node is ready
 ([emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356),
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)).
 
