@@ -28,9 +28,9 @@
 #                             opened, the name left alone
 #   ready_lost                readiness is gone when the call looks again after it installed the SIGTERM hook (a
 #                             shutdown began): waiting, nothing opened
-#   shutdown_first            erl_signal_server is busy in a handler (as while EMQX's SIGTERM handler waits for the
-#                             broker's shutdown after a SIGTERM that came first): the install of the hook times out
-#                             after 5 s, nothing opened, the name free again
+#   shutdown_first            erl_signal_server is busy in a handler for longer than the install's 5 s (EMQX's SIGTERM
+#                             handler keeps it busy until EMQX has stopped its applications, after a SIGTERM that came
+#                             first): the install of the hook times out after 5 s, nothing opened, the name free again
 #   sigterm_stops_first       after the open a SIGTERM reaches the VM (erl_signal_server gets {notify, sigterm}, as from
 #                             erts): the gate's hook stops the running listener with the unit's call, says so on the
 #                             VM's output and removes itself

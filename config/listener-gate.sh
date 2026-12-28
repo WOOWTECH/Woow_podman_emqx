@@ -41,10 +41,12 @@
 # ended, stops every listener that runs (the unit's ExecStop= call, made inside the broker, at most 10 s), says so in
 # the journal ("listener-gate: SIGTERM ...") and removes itself; it changes nothing at a stop that comes after the
 # unit's listener stop. A listener stop in ExecStopPost= would come too late: systemd runs it only after conmon has
-# ended, that is after EMQX has shut down. erl_signal_server cannot take the debug function while it runs EMQX's
-# shutdown, so after a SIGTERM that came first the install times out, and the call checks readiness once more after the
-# install: a broker that is shutting down is never opened. This script ends at once on the SIGTERM (no trap: a trap
-# would wait for the call under way, which the debug function covers).
+# ended, that is after EMQX has shut down. erl_signal_server takes no install while it runs EMQX's own SIGTERM handler,
+# and that handler returns only after EMQX's application stop (emqx_machine_boot:stop_apps/0) has run, which stops the
+# emqx application and with it the hooks table that the readiness check reads. So after a SIGTERM that came first the
+# install waits until then (at most 5 s: then it fails and the call opens nothing), and the call checks readiness once
+# more after the install: a broker whose applications were stopped is not opened. This script ends at once on the
+# SIGTERM (no trap: a trap would wait for the call under way, which the debug function covers).
 #
 # The broker's answer is read from emqx eval's standard output only, from the line where the answer starts: lines
 # printed before it (warnings) are skipped, and podman's and nodetool's standard error never reaches the parser (it is

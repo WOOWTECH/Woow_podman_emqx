@@ -89,9 +89,12 @@
   `woow_listener_gate_opening`; at most 10 s), stops every running listener with the call of the unit's `ExecStop=`
   (in a process of its own, at most 10 s), prints `listener-gate: SIGTERM while the MQTT listeners ran: stopped them
   before the broker's own shutdown: ...` on the broker's output and removes itself; after the unit's listener stop it
-  finds nothing to stop and prints nothing. `erl_signal_server` cannot take the debug function while it runs EMQX's
-  shutdown, so after a SIGTERM that came first the install times out and nothing is opened, and the gate checks
-  readiness once more after the install. A listener stop in `ExecStopPost=` would come too late: systemd runs it only
+  finds nothing to stop and prints nothing. `erl_signal_server` takes no install while it runs EMQX's own SIGTERM
+  handler, which returns only after EMQX's application stop (`emqx_machine_boot:stop_apps/0`, which stops the `emqx`
+  application and with it the hooks that the readiness check reads) has run. So after a SIGTERM that came first the
+  install waits until then (at most 5 s; then it fails and nothing is opened), and the gate checks readiness once more
+  after the install, so a broker whose applications were stopped is not opened. A listener stop in `ExecStopPost=`
+  would come too late: systemd runs it only
   after conmon, which passes the SIGTERM on to EMQX, has ended. A second call of the gate that finds the name taken
   waits (`opening`). New e2e phase `stop-after-open`: a drop-in adds `ExecStartPost=/usr/bin/sleep 10` after the gate,
   so that the unit stays activating with the listeners open, and the unit is stopped 0, 0.5, 1, 2 and 4 s after the

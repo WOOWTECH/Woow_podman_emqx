@@ -384,8 +384,9 @@ t_the_call_waits_for_auth_then_opens_with_emqx_listeners_start() {
 # The SIGTERM hook (StopFirst) that the call installs before it opens: it acts only on the SIGTERM notification that
 # erl_signal_server gets (erts sends it {notify, sigterm}), waits for a call that is opening (by its name, bounded),
 # makes the unit's listener stop inside the broker (bounded, in a process of its own), says so on the broker's own
-# output only when a listener ran, never raises (sys would otherwise take erl_signal_server down with it) and removes
-# itself (done); every other event leaves it as it was.
+# output only when a listener ran, never raises (a catch-all; in the broker's OTP 26.2.5, sys drops a debug function
+# that raises an error or exit and erl_signal_server goes on) and removes itself (done); every other event leaves it
+# as it was.
 t_the_sigterm_hook_stops_the_listeners_before_the_broker_shuts_down() {
   local g stop_call hook
   g=$(gate_eval)
