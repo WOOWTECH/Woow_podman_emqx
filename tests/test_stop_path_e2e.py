@@ -604,6 +604,7 @@ class GateWindowTest(unittest.TestCase):
             entry(203.2, e2e.GATE_OPENED + ' of woow-emqx 3 s after the start: tcp:default'),
             entry(205, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
             entry(205.01, e2e.HOOK_STOPPED + " before the broker's own shutdown: {stopped,[{'tcp:default',ok}]}"),
+            entry(205.02, '2026-12-28T00:00:05.020000+00:00 received_terminate_signal, shutting down now.'),
             entry(207, 'Stopped emqx.service - Woow EMQX MQTT broker.', e2e.MSG_STOPPED),
             # a start of a unit without the gate: listeners before 'is running now!', no gate window
             entry(300, 'Starting emqx.service - Woow EMQX MQTT broker...'),
@@ -625,6 +626,11 @@ class GateWindowTest(unittest.TestCase):
                           res['gate_opens_then_stopped']), (1, 0.65, 0.65, 1))
         self.assertEqual(res['hook_stops'], 1)
         self.assertEqual(res['first_hook_us'], 205010000)
+        self.assertEqual((res['terminate_lines'], res['hook_before_terminate']), (1, 1))
+        self.assertIsNone(res['container_log_hook_before_terminate'])  # no container log given
+        self.assertEqual(e2e.hook_first(['received_terminate_signal, shutting down now.',
+                                         e2e.HOOK_STOPPED + ': {stopped,[]}']), 0)
+        self.assertIsNone(e2e.hook_first([e2e.HOOK_STOPPED + ': {stopped,[]}']))
         self.assertEqual(res['first_mqtt_listener_us'], 103000000)
         later = e2e.count(self.journal(), [], {}, since_us=int(150 * 1e6))
         self.assertEqual((later['gate_windows'], later['gate_opens_then_stopped'], later['first_mqtt_listener_us']),
@@ -685,7 +691,9 @@ class GateWindowTest(unittest.TestCase):
             c.append({'label': 'stop-after-open-' + label, 'journal_mqtt-password': leak,
                       'container_log_mqtt-password': leak, 'authn_crash_lines': leak, 'probe_accepted_total': 0,
                       'hook_stops': hooks, 'gate_opens': 1, 'container_log_running_now': 1,
-                      'first_hook_us': int((1001.012 + i * 100) * 1e6) if hooks else None,
+                      'first_hook_us': int((1001.012 + i * 100) * 1e6) if hooks else None, 'terminate_lines': 1,
+                      'hook_before_terminate': 1 if hooks else None,
+                      'container_log_hook_before_terminate': 1 if hooks else None,
                       'first_mqtt_listener_us': int((1000 + i * 100) * 1e6) if opened else None})
             t.append({'label': label, 'variant': variant, 'offset_s': 0.5, 't0': 995 + i * 100,
                       't_seen': 1000.4 + i * 100, 't_stop': 1001 + i * 100, 't_end': 1002.75 + i * 100,
@@ -717,7 +725,9 @@ class GateWindowTest(unittest.TestCase):
                                          ('before', 'in-window', 0), ('before', 'stopped', 0),
                                          ('before', 'container-log', 0), ('fixed', 'clean', 0),
                                          ('fixed', 'hook-each', 0), ('fixed', 'reproduced', 1),
-                                         ('before', 'clean', 1), ('before', 'hook-each', 1), ('nothing', 'clean', 1)):
+                                         ('before', 'clean', 1), ('before', 'hook-each', 1), ('nothing', 'clean', 1),
+                                         ('before', 'sigterm-reached', 0), ('fixed', 'sigterm-reached', 0),
+                                         ('fixed', 'hook-first', 0), ('before', 'hook-first', 1)):
                 self.assertEqual(self.window(counts, timing, variant, check)[0], code, (variant, check))
             code, out = self.window(counts, timing, 'before', 'reproduced')
             self.assertIn('3 journal entries and 3 container log lines with the MQTT password; the journal had them in 1 of 2 stops', out)

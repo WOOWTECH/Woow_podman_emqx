@@ -97,7 +97,8 @@
   so that the unit stays activating with the listeners open, and the unit is stopped 0, 0.5, 1, 2 and 4 s after the
   gate's open, twice each, while the clients connect, first with the gate of c00b752 (before the hook), then with this
   one; per stop it counts the password copies in the journal and in the stopped container's own log (captured with
-  `podman logs -f` while it ran). In runs 52208535519 and 52211774325 all 10 stops per job came in that moment (0.07 to
+  `podman logs -f` while it ran), and it checks that EMQX's own SIGTERM handler spoke (`received_terminate_signal`)
+  and, with this gate, that the hook spoke before it, in both. In runs 52208535519 and 52211774325 all 10 stops per job came in that moment (0.07 to
   4.3 s after the first listener line of the open, the unit activating): with the gate of c00b752 every stop left the
   MQTT password in the journal and in the container log (in the jobs from 8cda02b, main 25a2352 and 937ab4b: 161, 435
   and 182 copies in the first run, 362, 315 and 161 in the second, the same count in both places; 170, 473 and 196 crash

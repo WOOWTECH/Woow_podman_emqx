@@ -68,6 +68,8 @@ GATE_OPENED = 'listener-gate: authentication and authorization are ready: opened
 GATE_ERROR = 'listener-gate: ERROR:'
 # what the gate's SIGTERM hook prints inside the broker (the container log) when it stopped running listeners
 HOOK_STOPPED = 'listener-gate: SIGTERM while the MQTT listeners ran: stopped them'
+# what EMQX 5.8.9's own SIGTERM handler prints before it starts the shutdown (emqx_machine_signal_handler)
+EMQX_TERMINATE = 'received_terminate_signal'
 # systemd catalog message ID: unit started (the start job is done: the unit is active)
 MSG_STARTED = '39f53479d3a045ac8e11786248231fbf'
 ACCEPTED_AT_CAP = 5000
@@ -642,6 +644,14 @@ def gate_windows(entries):
     return out, stopped
 
 
+def hook_first(lines):
+    """1 when the gate's hook spoke before EMQX's own SIGTERM handler in these lines, 0 when after, None when either is
+    missing."""
+    hook = next((i for i, m in enumerate(lines) if m.startswith(HOOK_STOPPED)), None)
+    term = next((i for i, m in enumerate(lines) if EMQX_TERMINATE in m), None)
+    return None if hook is None or term is None else int(hook < term)
+
+
 def count(entries, log_lines, values, since_us=0, accepted_at=()):
     window = [e for e in entries if e['t'] >= since_us]
     res = {'journal_entries': len(window)}
@@ -692,6 +702,11 @@ def count(entries, log_lines, values, since_us=0, accepted_at=()):
     # no 'Stopping' for a stop of a unit that is still activating)
     hooks = [e['t'] for e in window if e['msg'].startswith(HOOK_STOPPED)]
     res['first_hook_us'] = hooks[0] if hooks else None
+    # EMQX's own SIGTERM handler ('received_terminate_signal'): that the SIGTERM reached the broker, and whether the
+    # hook spoke before it, in the order of the journal and of the container log
+    res['terminate_lines'] = sum(1 for e in window if EMQX_TERMINATE in e['msg'])
+    res['hook_before_terminate'] = hook_first([e['msg'] for e in window])
+    res['container_log_hook_before_terminate'] = hook_first(log_lines)
     res['container_log_hook_stops'] = sum(1 for line in log_lines if line.startswith(HOOK_STOPPED))
     res['container_log_lines'] = len(log_lines)
     res['container_log_running_now'] = sum(1 for line in log_lines if 'is running now!' in line)
@@ -814,6 +829,12 @@ def window_check(rows, check):
     if check == 'hook-each':
         bad = [r['label'] for r in rows if r.get('hook_stops') != 1]
         return not bad, f'the SIGTERM hook stopped the listeners in {len(rows) - len(bad)} of {len(rows)} stops' + (f' (not: {", ".join(bad)})' if bad else '')
+    if check == 'sigterm-reached':
+        bad = [r['label'] for r in rows if not r.get('terminate_lines')]
+        return not bad, f'EMQX\'s own SIGTERM handler spoke in {len(rows) - len(bad)} of {len(rows)} stops' + (f' (not: {", ".join(bad)})' if bad else '')
+    if check == 'hook-first':
+        bad = [r['label'] for r in rows if r.get('hook_before_terminate') != 1 or r.get('container_log_hook_before_terminate') != 1]
+        return not bad, f'the hook spoke before EMQX\'s own SIGTERM handler, in the journal and in the container log, in {len(rows) - len(bad)} of {len(rows)} stops' + (f' (not: {", ".join(bad)})' if bad else '')
     if check == 'hook-none':
         n = sum(r.get('hook_stops') or 0 for r in rows)
         return n == 0, f'{n} lines of the SIGTERM hook'
@@ -829,7 +850,9 @@ def cmd_window(a):
               f'in the container log {r.get("container_log_mqtt-password")}; wrong password '
               f'{r.get("journal_wrong-password")}; hook crash lines {r.get("authn_crash_lines")}; logins that must fail '
               f'accepted {r.get("probe_accepted_total")}; SIGTERM hook {r.get("hook_stops")} (its line '
-              f'{r["hook_after_stop_s"]} s after the stop was asked for)')
+              f'{r["hook_after_stop_s"]} s after the stop was asked for; before EMQX\'s own SIGTERM handler: '
+              f'{r.get("hook_before_terminate")} in the journal, {r.get("container_log_hook_before_terminate")} in the '
+              f'container log)')
     if a.check:
         ok, why = window_check(rows, a.check)
         print(f'{a.variant} {a.check}: {why}')
@@ -1011,7 +1034,7 @@ def main(argv=None):
     p.add_argument('--timing', required=True)
     p.add_argument('--variant', required=True)
     p.add_argument('--check', choices=('in-window', 'stopped', 'reproduced', 'clean', 'container-log', 'hook-each',
-                                       'hook-none'))
+                                       'hook-none', 'sigterm-reached', 'hook-first'))
     p.set_defaults(f=cmd_window)
     p = sub.add_parser('expect')
     p.add_argument('--file', required=True)

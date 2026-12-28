@@ -40,10 +40,11 @@
 #                             stops each, while the clients connect. systemd skips ExecStop= then and EMQX gets SIGTERM
 #                             with its listeners open. Counted per stop: password copies in the journal and in the
 #                             stopped container's own log (captured with podman logs -f while it ran), crash lines,
-#                             accepted logins that must fail, lines of the gate's SIGTERM hook. variant before: the
-#                             gate of GATE_BEFORE_HOOK (no SIGTERM hook): the defect must reproduce; fixed: this
-#                             checkout's gate: no copy, and the hook stopped the listeners at every stop. Then a start
-#                             through this checkout's gate without the drop-in.
+#                             accepted logins that must fail, lines of the gate's SIGTERM hook and of EMQX's own
+#                             SIGTERM handler. variant before: the gate of GATE_BEFORE_HOOK (no SIGTERM hook): the
+#                             defect must reproduce; fixed: this checkout's gate: no copy, and the hook stopped the
+#                             listeners at every stop, before EMQX's own handler spoke. Then a start through this
+#                             checkout's gate without the drop-in.
 #   uninstall-unit            uninstall.sh of this checkout while the package broker runs under emqx.service: it stops
 #                             the listeners first, and the unit stop stops the broker
 #   uninstall-foreign         a container named woow-emqx that no unit runs (a compose-era broker on a host without
@@ -982,6 +983,8 @@ phase_stop_after_open() {
     window --variant "$variant" --check stopped
   check "$ph" 'the captured container logs hold EMQX'"'"'s own output (the container log was read)' \
     window --variant "$variant" --check container-log
+  check "$ph" 'EMQX'"'"'s own SIGTERM handler spoke at every stop (the SIGTERM reached the broker)' \
+    window --variant "$variant" --check sigterm-reached
   if [[ $variant == before ]]; then
     check "$ph" 'without the SIGTERM hook: the MQTT password reached the journal and the container log (the defect)' \
       window --variant before --check reproduced
@@ -991,6 +994,8 @@ phase_stop_after_open() {
       window --variant fixed --check clean
     check "$ph" 'with the SIGTERM hook: it stopped the listeners before the broker'"'"'s shutdown at every stop' \
       window --variant fixed --check hook-each
+    check "$ph" 'with the SIGTERM hook: it spoke before EMQX'"'"'s own SIGTERM handler, in the journal and in the container log' \
+      window --variant fixed --check hook-first
     gw=$(python3 - "$RES/counts.jsonl" <<'PY2'
 import json, sys
 rows = [json.loads(line) for line in open(sys.argv[1]) if json.loads(line)['label'] == 'since-fix']
