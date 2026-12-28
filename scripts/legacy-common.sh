@@ -11,7 +11,7 @@
 #            the user unit podman-restart.service is enabled AND a legacy container's restart policy
 #            is exactly `always` - podman 4.9.3 cannot change a policy in place, so a renamed copy
 #            would revive at the next boot and fight the new Quadlet container for its name, ports
-#            and volumes. woow-emqx is that container on woowtechopenclaw.
+#            and volumes. woow-emqx is that container on the reference machine.
 #
 # What capture-then-remove cannot preserve is the container's writable layer. LEGACY_COMMIT_ALWAYS
 # names the containers whose own deploy or upgrade script writes into the running container, and
@@ -50,8 +50,8 @@ app_volume_identity() {
 }
 
 # app_legacy_rw_bytes <container>: the container's writable-layer size in bytes, '' when unknown.
-# podman 4.9.3 needs --size for SizeRw; `podman diff` is NOT a substitute (on the live openclaw
-# hermes-agent it printed an empty object while SizeRw was 42 672 686 bytes).
+# podman 4.9.3 needs --size for SizeRw; `podman diff` is NOT a substitute (on the reference machine's
+# live hermes-agent it printed an empty object while SizeRw was 42 672 686 bytes).
 app_legacy_rw_bytes() {
   local rw
   rw=$(podman inspect --size --format '{{.SizeRw}}' "${1:?usage: app_legacy_rw_bytes <container>}" 2>/dev/null) || rw=''

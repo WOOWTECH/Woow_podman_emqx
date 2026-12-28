@@ -11,9 +11,9 @@
 # podman and systemctl are the doubles in tests/shims, placed first on PATH; every test gets its own
 # HOME and shim state. No container is created and the real user manager is never touched. Two host
 # shapes are modelled:
-#   toypark1234       podman-restart.service disabled -> rename, which is what the seven live
+#   rehearsal host    podman-restart.service disabled -> rename, which is what the seven live
 #                     migrations do today
-#   woowtechopenclaw  podman-restart.service enabled and woow-emqx's restart policy is exactly
+#   reference machine podman-restart.service enabled and woow-emqx's restart policy is exactly
 #                     `always` -> capture and remove, because a renamed copy would revive at the
 #                     next boot and fight the Quadlet container for its name, its five ports and
 #                     both volumes
@@ -43,7 +43,7 @@ expect_ok() { OUT=$( ("$@") 2>&1) || die_t "expected success of: $*"$'\n'"$OUT";
 expect_fail() { if OUT=$( ("$@") 2>&1); then die_t "expected failure of: $*"$'\n'"$OUT"; fi; }
 
 # ---- fixtures ---------------------------------------------------------------------------
-# mk_emqx <policy> [rw bytes]: the live woow-emqx of woowtechopenclaw, as podman-compose left it.
+# mk_emqx <policy> [rw bytes]: the live woow-emqx of the reference machine, as podman-compose left it.
 # Its CreateCommand is a `podman run` carrying -d and no --restart (compose keeps the policy on the
 # container object only), and its writable layer is the 11 336 bytes measured on that host.
 mk_emqx() {
@@ -78,7 +78,7 @@ mk_api_created() {
   mk_emqx "$1"
   : >"$SHIM_STATE/containers/woow-emqx/createcommand.argv0"
 }
-enable_restart_unit() { # what woowtechopenclaw looks like
+enable_restart_unit() { # what the reference machine looks like
   mkdir -p "$SHIM_STATE/units/podman-restart.service"
   echo enabled >"$SHIM_STATE/units/podman-restart.service/UnitFileState"
 }
@@ -99,10 +99,10 @@ set_project() {
   printf '%s' "$2" >"$SHIM_STATE/containers/$1/labels"
 }
 
-# ---- the toypark shape: rename, and nothing else ------------------------------------------
+# ---- the rehearsal-host shape: rename, and nothing else -----------------------------------
 t_disabled_restart_unit_keeps_the_rename_path() {
   mk_emqx unless-stopped
-  eq "$(ql_rollback_strategy woow-emqx 2>/dev/null)" rename "strategy on a toypark-like host"
+  eq "$(ql_rollback_strategy woow-emqx 2>/dev/null)" rename "strategy on a host like the rehearsal host"
   expect_ok app_legacy_retire rename 20260914 "$T/bk" woow-emqx
   has "$OUT" "renamed woow-emqx -> woow-emqx-legacy-20260914"
   eq "$(ncalls 'podman rm ')" 0 "nothing is removed on the rename path"
@@ -121,11 +121,11 @@ t_always_policy_with_a_disabled_unit_is_still_rename() {
   eq "$(ql_rollback_strategy woow-emqx 2>/dev/null)" rename "a disabled unit never revives anything"
 }
 
-# ---- the openclaw shape: capture, then remove ---------------------------------------------
+# ---- the reference-machine shape: capture, then remove ------------------------------------
 t_enabled_restart_unit_and_always_policy_takes_the_capture_path() {
   enable_restart_unit
   mk_emqx always
-  eq "$(ql_rollback_strategy woow-emqx 2>/dev/null)" capture "strategy on an openclaw-like host"
+  eq "$(ql_rollback_strategy woow-emqx 2>/dev/null)" capture "strategy on a host like the reference machine"
   expect_ok app_legacy_capture "$T/bk" woow-emqx
   [[ -s $T/bk/legacy-container/woow-emqx/meta ]] || die_t "no capture of woow-emqx"
   eq "$(sed -n 's/^RECREATABLE=//p' "$T/bk/legacy-container/woow-emqx/meta")" 1 "woow-emqx is recreatable"
@@ -288,7 +288,7 @@ t_the_units_adopt_the_compose_era_names() {
 # rootlessport, the catatonit pause process - and every one of them inherited that descriptor and
 # held the flock for as long as the container lived. The next install, upgrade, uninstall or
 # --rollback then died with "another install/upgrade/uninstall is running". Reproduced live on
-# toypark1234, where /proc named conmon and slirp4netns as the two holders, and worked around here
+# a rehearsal host, where /proc named conmon and slirp4netns as the two holders, and worked around here
 # with an app_unlocked wrapper that closed the descriptor for one command.
 #
 # 1.5.0 deletes the descriptor instead. The lock is the DIRECTORY <state>/<app>/lock.d holding an
@@ -435,7 +435,7 @@ t_the_migration_checks_the_project_label_before_touching_anything() {
   code=$(grep -vE '^[[:space:]]*#|ql_(info|warn|die) ' "$REPO/scripts/migrate-legacy.sh")
   grep -q 'app_check_not_foreign' <<<"$code" || die_t "the migration never checks the compose project label"
   grep -q "^LEGACY_PROJECT=woow_podman_emqx$" "$REPO/scripts/migrate-legacy.sh" \
-    || die_t "LEGACY_PROJECT is not the compose project openclaw uses"
+    || die_t "LEGACY_PROJECT is not the compose project the reference machine uses"
   return 0
 }
 

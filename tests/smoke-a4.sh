@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/smoke-a4.sh: regression test for the bug found on a live migration attempt on
-# woowtechopenclaw - scripts/migrate-legacy.sh's step 5 (post-cutover verification) called
+# the reference machine - scripts/migrate-legacy.sh's step 5 (post-cutover verification) called
 # tests/smoke.sh without a way to tell it the dashboard password was intentionally kept from the
 # legacy deployment (--keep-dashboard-password), so smoke's A4 tried to log in with the *generated*
 # secret, got 401, and a cutover that had actually succeeded was auto-rolled-back.

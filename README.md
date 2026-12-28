@@ -408,7 +408,7 @@ tests/lint-repo.sh       credential scan, compose removal, README and EMQX invar
 tests/rollback-model.sh  the rollback model and the adoption proof, against tests/shims (CI)
 tests/shims/             podman and systemctl doubles; no container is ever created
 tests/test_app_settings.py  the settings page contract: manifest, engine pin, get/apply and install.sh's helpers (shims, CI)
-docs/migration-rehearsal-toypark1234.md   output of the end-to-end rehearsal of the migration
+docs/migration-rehearsal.md   output of the end-to-end rehearsal of the migration
 ```
 
 Development checks, all static, no containers: `bash tests/dryrun.sh`,
