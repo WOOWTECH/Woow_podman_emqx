@@ -685,15 +685,12 @@ def count(entries, log_lines, values, since_us=0, accepted_at=()):
     res['gate_opens_then_stopped'] = gw_stopped
     # the gate's SIGTERM hook: in the journal (the broker's output reaches it) and in the container log
     res['hook_stops'] = sum(1 for e in window if e['msg'].startswith(HOOK_STOPPED))
-    # how soon after systemd's 'Stopping' the hook spoke (the SIGTERM reached the broker at once: conmon passes it on)
-    delays, stopping_at = [], None
-    for e in window:
-        if is_unit_msg(e, MSG_STOPPING, 'Stopping'):
-            stopping_at = e['t']
-        elif stopping_at is not None and e['msg'].startswith(HOOK_STOPPED):
-            delays.append(round((e['t'] - stopping_at) / 1e6, 3))
-            stopping_at = None
-    res['hook_after_stopping_s_max'] = max(delays) if delays else None
+    # how far the hook's line is from systemd's 'Stopping' of the same stop (systemd logs 'Stopping' only after it has
+    # sent the SIGTERM, so the hook's line may come first): the SIGTERM reached the broker at once (conmon passes it on)
+    stopping = [e['t'] for e in window if is_unit_msg(e, MSG_STOPPING, 'Stopping')]
+    deltas = [min((round((e['t'] - t) / 1e6, 3) for t in stopping), key=abs)
+              for e in window if e['msg'].startswith(HOOK_STOPPED) and stopping]
+    res['hook_from_stopping_s_max'] = max(deltas, key=abs) if deltas else None
     res['container_log_hook_stops'] = sum(1 for line in log_lines if line.startswith(HOOK_STOPPED))
     res['container_log_lines'] = len(log_lines)
     res['container_log_running_now'] = sum(1 for line in log_lines if 'is running now!' in line)
@@ -828,8 +825,8 @@ def cmd_window(a):
               f'{r.get("rc")}, then {r.get("state_after")}); MQTT password in the journal {r.get("journal_mqtt-password")}, '
               f'in the container log {r.get("container_log_mqtt-password")}; wrong password '
               f'{r.get("journal_wrong-password")}; hook crash lines {r.get("authn_crash_lines")}; logins that must fail '
-              f'accepted {r.get("probe_accepted_total")}; SIGTERM hook {r.get("hook_stops")} (it spoke '
-              f'{r.get("hook_after_stopping_s_max")} s after systemd\'s Stopping)')
+              f'accepted {r.get("probe_accepted_total")}; SIGTERM hook {r.get("hook_stops")} (its line '
+              f'{r.get("hook_from_stopping_s_max")} s from systemd\'s Stopping)')
     if a.check:
         ok, why = window_check(rows, a.check)
         print(f'{a.variant} {a.check}: {why}')

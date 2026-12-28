@@ -622,11 +622,22 @@ class GateWindowTest(unittest.TestCase):
         self.assertEqual((res['gate_windows'], res['gate_window_s_median'], res['gate_window_s_max'],
                           res['gate_opens_then_stopped']), (1, 0.65, 0.65, 1))
         self.assertEqual(res['hook_stops'], 1)
-        self.assertEqual(res['hook_after_stopping_s_max'], 0.01)
+        self.assertEqual(res['hook_from_stopping_s_max'], 0.01)
         self.assertEqual(res['first_mqtt_listener_us'], 103000000)
         later = e2e.count(self.journal(), [], {}, since_us=int(150 * 1e6))
         self.assertEqual((later['gate_windows'], later['gate_opens_then_stopped'], later['first_mqtt_listener_us']),
                          (0, 1, 203000000))
+
+    def test_the_hook_line_may_come_before_systemds_stopping(self):
+        lines = [
+            entry(200, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            entry(202, 'EMQX 5.8.9 is running now!'),
+            entry(203, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(204.996, e2e.HOOK_STOPPED + " before the broker's own shutdown: {stopped,[{'tcp:default',ok}]}"),
+            entry(205, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
+        ]
+        res = e2e.count(e2e.parse_journal('\n'.join(lines)), [], {})
+        self.assertEqual((res['hook_stops'], res['hook_from_stopping_s_max']), (1, -0.004))
 
     def test_count_reads_a_container_log_capture(self):
         with tempfile.TemporaryDirectory() as d:
