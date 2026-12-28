@@ -283,17 +283,27 @@ that it booted without its listeners, then opens every enabled listener and chec
 Without any MQTT authenticator (EMQX would let every client in) it keeps them closed, says so once in
 the journal, and opens them as soon as one is added, for example on the dashboard. A start or restart
 through `systemctl --user`, `install.sh`, `upgrade.sh` or the settings page returns once the listeners
-are open; the dashboard and the healthcheck do not wait for them. When the listeners cannot be opened
+are open; the dashboard and the healthcheck do not wait for them. That makes a restart slower: in e2e run
+[52188654934](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52188654934) `systemctl --user
+restart` returned after 5.5 to 7.9 s instead of 1.7 to 3.0 s, and the longest pause in the test clients'
+logins per restart grew at the median from 4.77 to 6.76 s (job from main 25a2352; 4.76 to 5.43 s and 3.58
+to 4.85 s in the other two jobs). When the listeners cannot be opened
 (not within 300 s, or a listener does not start), the gate closes the ones that run, stops the broker
 container (or says that podman killed it when it did not stop within 30 s) and fails the start:
 `systemctl --user status emqx.service` shows the failed start, the journal has
 `listener-gate: ERROR: ...`, and systemd starts the broker again (`Restart=always`). A stop or restart
-that arrives while the gate still waits (the unit is "activating") skips `ExecStop=`: systemd runs it
-only for a service that finished starting. Quadlet's `ExecStopPost=` then stops and removes the broker
-(EMQX's own shutdown; about 2 s in the e2e run), and the unit shows as failed (result `signal`) until it
-starts again. The listeners are still closed then, so no client logs in during that shutdown; only a
-stop within about a second of the gate opening them shuts EMQX down with them open, as stops did before
-the listener stop. The gate goes once the image refuses connections until the node is ready
+that arrives while the unit is still "activating" (the gate waits, or it has opened the listeners and
+systemd has not marked the unit active yet) skips `ExecStop=`: systemd runs it only for a service that
+finished starting. systemd sends SIGTERM to conmon, which passes it on to EMQX; EMQX shuts down,
+Quadlet's `ExecStopPost=` removes the container, and the unit shows as failed (result `signal`) until it
+starts again. Such a stop of a booted broker took 1.5, 1.8 and 1.9 s in e2e run 52188654934. While the
+gate waits, the listeners are still closed, so no client logs in during that shutdown. Before it opens
+them, the gate installs a SIGTERM hook in the broker: on SIGTERM it stops the listeners first, inside the
+broker, and only then lets EMQX shut down (`listener-gate: SIGTERM ...` in the journal), so that a stop in
+the moment between the open and the unit becoming active no longer shuts EMQX down with them open. The e2e
+phase `stop-after-open` stops the unit in that moment, with the gate before the hook and with this one,
+and counts the password copies in the journal and in the container's own log. The gate goes once the
+image refuses connections until the node is ready
 ([emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356),
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)).
 

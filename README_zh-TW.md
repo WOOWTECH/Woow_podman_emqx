@@ -253,13 +253,20 @@ broker 每次啟動，都要等帳號驗證與授權準備好之後才打開 MQT
 才打開所有啟用的監聽器，並確認它們都在執行。若完全沒有設定 MQTT 帳號驗證器（EMQX 會讓任何客戶端登入），
 它會讓監聽器保持關閉，在日誌說明一次原因，等加上驗證器（例如在 Dashboard 上）後立刻打開。
 經由 `systemctl --user`、`install.sh`、`upgrade.sh` 或設定頁的啟動與重啟，會在監聽器打開後才返回；Dashboard
-與健康檢查不必等它。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器、停止
+與健康檢查不必等它。因此重啟會變慢：在 e2e 執行
+[52188654934](https://github.com/WOOWTECH/Woow_podman_emqx/actions/runs/52188654934) 中，`systemctl --user restart`
+要 5.5 到 7.9 秒才返回（原本 1.7 到 3.0 秒），每次重啟時測試客戶端兩次登入之間最長的空檔，中位數從 4.77 秒變成
+6.76 秒（從 main 25a2352 開始的工作；另外兩個工作是 4.76 到 5.43 秒、3.58 到 4.85 秒）。若監聽器打不開（300 秒內沒有就緒，或有監聽器啟動失敗），它會關掉已在執行的監聽器、停止
 broker 容器（若 30 秒內停不下來而被 podman 強制結束，也會如實說明），並讓這次啟動失敗：`systemctl --user status emqx.service` 會顯示啟動失敗，日誌有 `listener-gate: ERROR: ...`，
-systemd 會再啟動 broker（`Restart=always`）。若在關卡還在等待時（單元仍是 "activating"）停止或重啟 broker，
-systemd 會跳過 `ExecStop=`（它只對已啟動完成的服務執行 `ExecStop=`）：接著由 Quadlet 的 `ExecStopPost=`
-停止並移除 broker（EMQX 自己的關閉流程；e2e 實測約 2 秒），單元在下次啟動前會顯示為失敗（result `signal`）。
-此時監聽器仍是關閉的，所以關閉期間沒有客戶端能登入；只有在關卡打開監聽器前後約一秒內的停止，才會在監聽器
-開著時關閉 EMQX，就像加上監聽器停止之前的每次停止一樣。等映像本身在節點就緒前拒絕連線
+systemd 會再啟動 broker（`Restart=always`）。若在單元仍是 "activating" 時停止或重啟 broker（關卡還在等待，
+或它已打開監聽器、但 systemd 還沒把單元標為 active），systemd 會跳過 `ExecStop=`（它只對已啟動完成的服務執行
+`ExecStop=`）：systemd 把 SIGTERM 送給 conmon，conmon 轉給 EMQX；EMQX 自行關閉，Quadlet 的 `ExecStopPost=` 移除
+容器，單元在下次啟動前會顯示為失敗（result `signal`）。在 e2e 執行 52188654934 中，這樣停止一個已開機的 broker
+花了 1.5、1.8 與 1.9 秒。關卡還在等待時監聽器仍是關閉的，所以關閉期間沒有客戶端能登入。關卡在打開監聽器之前，
+會先在 broker 裡裝一個 SIGTERM 掛鉤：收到 SIGTERM 時，它先在 broker 內停掉監聽器，再讓 EMQX 關閉（日誌出現
+`listener-gate: SIGTERM ...`），因此在打開監聽器到單元變成 active 之間的停止，不會再讓 EMQX 在監聽器開著時關閉。
+e2e 的 `stop-after-open` 階段會在這段時間內停止單元，分別用加掛鉤之前的關卡與目前的關卡，並計算日誌與容器本身
+記錄中出現密碼的次數。等映像本身在節點就緒前拒絕連線
 （[emqx/emqx#18356](https://github.com/emqx/emqx/pull/18356)、
 [emqx/emqx#18357](https://github.com/emqx/emqx/pull/18357)），就可以拿掉這道關卡。
 
