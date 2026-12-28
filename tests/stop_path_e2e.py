@@ -13,9 +13,13 @@ throwaway GitHub-hosted runner (.github/workflows/stop-path-e2e.yml). Standard l
   status --file F --key K       print one counter of the status file
   gap --file F --from T --to T  the longest pause between two logins of the package clients that overlaps that time
   count --label L --dir D ...   count, in-process, the emqx.service journal entries since --since (all without it) and
-                                the lines of the current container log that hold a generated value, the crash lines of
-                                the authentication hook, the listener stops of the unit, the stop durations, and the
-                                accepted probe logins by window (stopping, starting, elsewhere); counts only
+                                the lines of the current container log (or of --container-log, a capture of a container
+                                that is gone) that hold a generated value, the crash lines of the authentication hook,
+                                the listener stops of the unit and of the gate's SIGTERM hook, the stop durations, the
+                                accepted probe logins by window (stopping, starting, elsewhere) and how long after the
+                                gate's open systemd marked the unit active; counts only
+  window --counts F --timing F --variant V [--check C]   the stops right after the gate's open of one variant
+                                (phase stop-after-open): one line per stop and the totals; a check over them
   expect --file F --label L --key K --op OP --value N   compare a recorded count (eq, le, ge, gt)
   clients-back --file F --after T   every package client (6 that churn, 2 that hold) logged in after T
   dashboard --dir D --url U     log in to the dashboard API as admin with the generated password (HTTP 200, a token)
@@ -62,6 +66,10 @@ MQTT_LISTENER_STARTED = re.compile(r'^Listener (tcp|ssl|ws|wss|quic):\S+ on .* s
 # what config/listener-gate.sh prints (emqx.service's ExecStartPost=)
 GATE_OPENED = 'listener-gate: authentication and authorization are ready: opened the MQTT listeners'
 GATE_ERROR = 'listener-gate: ERROR:'
+# what the gate's SIGTERM hook prints inside the broker (the container log) when it stopped running listeners
+HOOK_STOPPED = 'listener-gate: SIGTERM while the MQTT listeners ran: stopped them'
+# systemd catalog message ID: unit started (the start job is done: the unit is active)
+MSG_STARTED = '39f53479d3a045ac8e11786248231fbf'
 ACCEPTED_AT_CAP = 5000
 
 
@@ -601,6 +609,36 @@ def classify(times_s, stops, starts, since_us=0):
     return out
 
 
+def is_unit_msg(e, msg_id, verb):
+    """A message of systemd about emqx.service: by its catalog ID, or by its text when it has none."""
+    return e['id'] == msg_id or (e['msg'].startswith(verb + ' ') and UNIT_DESCRIPTION in e['msg'])
+
+
+def gate_windows(entries):
+    """The moment between the start gate's open and systemd marking emqx.service active, per open: from the first
+    'Listener ... started.' of an MQTT listener after 'is running now!' (a start through the gate opens them only
+    then) to systemd's 'Started ...' of the unit, in seconds. An open that a stop of the unit follows before that
+    (a stop while it was still activating) is counted apart. Returns (windows, opens then stopped)."""
+    out, stopped, up, open_at = [], 0, False, None
+    for e in entries:
+        msg = e['msg']
+        if is_unit_msg(e, MSG_STARTING, 'Starting'):
+            up, open_at = False, None
+        elif 'is running now!' in msg:
+            up, open_at = True, None
+        elif up and open_at is None and MQTT_LISTENER_STARTED.match(msg.rstrip()):
+            open_at = e['t']
+        elif is_unit_msg(e, MSG_STARTED, 'Started'):
+            if open_at is not None:
+                out.append(round((e['t'] - open_at) / 1e6, 3))
+            # from here on the unit is active: a listener that starts now is no open of the gate
+            up, open_at = False, None
+        elif is_unit_msg(e, MSG_STOPPING, 'Stopping'):
+            stopped += open_at is not None
+            up, open_at = False, None
+    return out, stopped
+
+
 def count(entries, log_lines, values, since_us=0, accepted_at=()):
     window = [e for e in entries if e['t'] >= since_us]
     res = {'journal_entries': len(window)}
@@ -639,6 +677,29 @@ def count(entries, log_lines, values, since_us=0, accepted_at=()):
             up_at = None
     res['gate_open_after_s_median'] = round(statistics.median(after), 2) if after else None
     res['gate_open_after_s_max'] = max(after) if after else None
+    # from the gate's open to the unit's 'Started' (the moment in which a stop skips ExecStop= with the listeners open)
+    gw, gw_stopped = gate_windows(window)
+    res['gate_windows'] = len(gw)
+    res['gate_window_s_median'] = round(statistics.median(gw), 3) if gw else None
+    res['gate_window_s_max'] = max(gw) if gw else None
+    res['gate_opens_then_stopped'] = gw_stopped
+    # the gate's SIGTERM hook: in the journal (the broker's output reaches it) and in the container log
+    res['hook_stops'] = sum(1 for e in window if e['msg'].startswith(HOOK_STOPPED))
+    # how soon after systemd's 'Stopping' the hook spoke (the SIGTERM reached the broker at once: conmon passes it on)
+    delays, stopping_at = [], None
+    for e in window:
+        if is_unit_msg(e, MSG_STOPPING, 'Stopping'):
+            stopping_at = e['t']
+        elif stopping_at is not None and e['msg'].startswith(HOOK_STOPPED):
+            delays.append(round((e['t'] - stopping_at) / 1e6, 3))
+            stopping_at = None
+    res['hook_after_stopping_s_max'] = max(delays) if delays else None
+    res['container_log_hook_stops'] = sum(1 for line in log_lines if line.startswith(HOOK_STOPPED))
+    res['container_log_lines'] = len(log_lines)
+    res['container_log_running_now'] = sum(1 for line in log_lines if 'is running now!' in line)
+    # when the MQTT listeners opened first in the window (the gate's open, or a boot of a unit without it)
+    first_open = next((e['t'] for e in window if MQTT_LISTENER_STARTED.match(e['msg'].rstrip())), None)
+    res['first_mqtt_listener_us'] = first_open
     return res
 
 
@@ -651,10 +712,14 @@ def accepted_times(status_file):
 
 def cmd_count(a):
     values = private_values(a.dir)
-    logs = subprocess.run(['podman', 'logs', 'woow-emqx'], capture_output=True, text=True)
+    if a.container_log:
+        # a capture of a container that a stop removed (podman logs -f while it ran)
+        log_text = Path(a.container_log).read_text(errors='replace') if Path(a.container_log).exists() else ''
+    else:
+        logs = subprocess.run(['podman', 'logs', 'woow-emqx'], capture_output=True, text=True)
+        log_text = logs.stdout + logs.stderr
     res = {'label': a.label, 't': round(time.time(), 3), 'since': a.since}
-    res.update(count(journal_entries(), (logs.stdout + logs.stderr).splitlines(), values, int(a.since * 1e6),
-                     accepted_times(a.status)))
+    res.update(count(journal_entries(), log_text.splitlines(), values, int(a.since * 1e6), accepted_times(a.status)))
     res['journald_suppressed'] = a.suppressed
     with open(a.out, 'a') as f:
         f.write(json.dumps(res) + '\n')
@@ -696,6 +761,79 @@ def cmd_balance(a):
     print(f'{a.label}: {c["stops"]} stops = {c["starts"]} starts with the listeners open while booting + '
           f'{c["gate_opens"]} opened by the start gate; the start gate failed {c["gate_errors"]} time(s)')
     sys.exit(0 if c['stops'] == c['starts'] + c['gate_opens'] and c['gate_errors'] == 0 else 1)
+
+
+# ---- stops right after the gate's open (phase stop-after-open) ---------------------------------------------------
+WINDOW_LEAKS = ('journal_mqtt-password', 'journal_wrong-password', 'journal_dashboard-password', 'journal_node-cookie',
+                'container_log_mqtt-password', 'container_log_wrong-password', 'container_log_dashboard-password',
+                'container_log_node-cookie', 'authn_crash_lines', 'probe_accepted_total')
+
+
+def window_rows(counts, timing, variant):
+    """The stops of one variant: each timing row (written by tests/stop-path-e2e.sh) with the count of the same label,
+    and what follows from both: when the stop came after the open, how long it took, whether it came inside the
+    moment (the unit still activating in start-post, the listeners open)."""
+    by_label = {r['label']: r for r in counts}
+    rows = []
+    for t in timing:
+        if t.get('variant') != variant:
+            continue
+        c = by_label.get('stop-after-open-' + t['label'], {})
+        r = {**c, **t}
+        opened = c.get('first_mqtt_listener_us')
+        r['stop_after_open_s'] = None if opened is None else round(t['t_stop'] - opened / 1e6, 2)
+        r['stop_s'] = round(t['t_end'] - t['t_stop'], 2)
+        r['in_window'] = int(t.get('state_at_stop') == 'activating/start-post' and opened is not None
+                             and c.get('gate_opens', 0) >= 1 and (r['stop_after_open_s'] or 0) >= 0)
+        rows.append(r)
+    return rows
+
+
+def window_check(rows, check):
+    """(passed, why) of one check over the stops of a variant."""
+    if not rows:
+        return False, 'no stop recorded'
+    if check == 'in-window':
+        bad = [r['label'] for r in rows if not r['in_window']]
+        return not bad, f'{len(rows) - len(bad)} of {len(rows)} stops came while the unit was activating with the listeners open' + (f' (not: {", ".join(bad)})' if bad else '')
+    if check == 'stopped':
+        bad = [r['label'] for r in rows if r.get('rc') != 0 or not r.get('container_gone') or r['stop_s'] >= 60]
+        return not bad, f'{len(rows) - len(bad)} of {len(rows)} stops returned 0 within TimeoutStopSec=60 and removed the container' + (f' (not: {", ".join(bad)})' if bad else '')
+    if check == 'reproduced':
+        n = sum(r.get('journal_mqtt-password') or 0 for r in rows)
+        c = sum(r.get('container_log_mqtt-password') or 0 for r in rows)
+        hit = sum(1 for r in rows if (r.get('journal_mqtt-password') or 0) > 0)
+        return n > 0 and c > 0, (f'{n} journal entries and {c} container log lines with the MQTT password; the journal '
+                                 f'had them in {hit} of {len(rows)} stops')
+    if check == 'clean':
+        sums = {k: sum(r.get(k) or 0 for r in rows) for k in WINDOW_LEAKS}
+        return not any(sums.values()), ', '.join(f'{k} {v}' for k, v in sums.items())
+    if check == 'container-log':
+        bad = [r['label'] for r in rows if not r.get('container_log_running_now')]
+        return not bad, f'{len(rows) - len(bad)} of {len(rows)} captured container logs hold EMQX\'s own output (is running now!)' + (f' (not: {", ".join(bad)})' if bad else '')
+    if check == 'hook-each':
+        bad = [r['label'] for r in rows if r.get('hook_stops') != 1]
+        return not bad, f'the SIGTERM hook stopped the listeners in {len(rows) - len(bad)} of {len(rows)} stops' + (f' (not: {", ".join(bad)})' if bad else '')
+    if check == 'hook-none':
+        n = sum(r.get('hook_stops') or 0 for r in rows)
+        return n == 0, f'{n} lines of the SIGTERM hook'
+    raise ValueError(check)
+
+
+def cmd_window(a):
+    rows = window_rows(load_jsonl(a.counts), load_jsonl(a.timing), a.variant)
+    for r in rows:
+        print(f'{r["label"]}: stop {r["offset_s"]} s after the open was seen ({r["stop_after_open_s"]} s after the '
+              f'first listener line), unit {r.get("state_at_stop")} then, the stop took {r["stop_s"]} s (rc '
+              f'{r.get("rc")}, then {r.get("state_after")}); MQTT password in the journal {r.get("journal_mqtt-password")}, '
+              f'in the container log {r.get("container_log_mqtt-password")}; wrong password '
+              f'{r.get("journal_wrong-password")}; hook crash lines {r.get("authn_crash_lines")}; logins that must fail '
+              f'accepted {r.get("probe_accepted_total")}; SIGTERM hook {r.get("hook_stops")} (it spoke '
+              f'{r.get("hook_after_stopping_s_max")} s after systemd\'s Stopping)')
+    if a.check:
+        ok, why = window_check(rows, a.check)
+        print(f'{a.variant} {a.check}: {why}')
+        sys.exit(0 if ok else 1)
 
 
 # ---- checks ------------------------------------------------------------------------------------------------------
@@ -866,7 +1004,15 @@ def main(argv=None):
     p.add_argument('--since', type=float, default=0.0)
     p.add_argument('--suppressed', type=int, default=0)
     p.add_argument('--status', default='', help='the clients\' status file (accepted probe logins)')
+    p.add_argument('--container-log', default='', help='a capture of the container log (the container is gone)')
     p.set_defaults(f=cmd_count)
+    p = sub.add_parser('window')
+    p.add_argument('--counts', required=True)
+    p.add_argument('--timing', required=True)
+    p.add_argument('--variant', required=True)
+    p.add_argument('--check', choices=('in-window', 'stopped', 'reproduced', 'clean', 'container-log', 'hook-each',
+                                       'hook-none'))
+    p.set_defaults(f=cmd_window)
     p = sub.add_parser('expect')
     p.add_argument('--file', required=True)
     p.add_argument('--label', required=True)

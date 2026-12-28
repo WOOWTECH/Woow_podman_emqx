@@ -34,6 +34,16 @@
 #                             before the start gate): systemd skips ExecStop=; recorded how long the stop takes; no
 #                             login that must fail accepted, no password in the journal, the container removed; then
 #                             a start through the gate
+#   stop-after-open <variant> stops right after the start gate opened the MQTT listeners, before emqx.service is active
+#                             (a drop-in adds ExecStartPost=/usr/bin/sleep after the gate, so that the unit stays
+#                             activating with the listeners open): at 0, 0.5, 1, 2 and 4 s after the open was seen, 2
+#                             stops each, while the clients connect. systemd skips ExecStop= then and EMQX gets SIGTERM
+#                             with its listeners open. Counted per stop: password copies in the journal and in the
+#                             stopped container's own log (captured with podman logs -f while it ran), crash lines,
+#                             accepted logins that must fail, lines of the gate's SIGTERM hook. variant before: the
+#                             gate of GATE_BEFORE_HOOK (no SIGTERM hook): the defect must reproduce; fixed: this
+#                             checkout's gate: no copy, and the hook stopped the listeners at every stop. Then a start
+#                             through this checkout's gate without the drop-in.
 #   uninstall-unit            uninstall.sh of this checkout while the package broker runs under emqx.service: it stops
 #                             the listeners first, and the unit stop stops the broker
 #   uninstall-foreign         a container named woow-emqx that no unit runs (a compose-era broker on a host without
@@ -66,6 +76,15 @@ GATE_LINE='ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh'
 GATE_DROPIN=$HOME/.config/systemd/user/emqx.service.d/e2e-gate-fails.conf
 SLOW_DROPIN=$HOME/.config/systemd/user/emqx.service.d/e2e-stop-while-activating.conf
 SESSION_ID=e2e-session-0
+OPEN_DROPIN=$HOME/.config/systemd/user/emqx.service.d/e2e-stop-after-open.conf
+GATE_FILE=$HOME/.config/emqx/listener-gate.sh
+# the start gate without the SIGTERM hook: the accepted gate of pull request #23 (merge c00b752, tree of f7ed15c),
+# read from the clone of the public repository ($FROM)
+GATE_BEFORE_HOOK=c00b752343b779c72787b9efacea2608a51a8bf5
+STOP_AFTER_OPEN_OFFSETS='0 0.5 1 2 4'
+STOP_AFTER_OPEN_REPS=2
+STOP_AFTER_OPEN_HOLD=10
+GATE_OPENED_TEXT='listener-gate: authentication and authorization are ready: opened the MQTT listeners'
 
 py() { python3 "$HERE/stop_path_e2e.py" "$@"; }
 say() { printf '\n=== %s\n' "$*"; }
@@ -251,9 +270,9 @@ journald_suppressed() {
   n=$(sudo journalctl --no-pager -o cat -u systemd-journald.service 2>/dev/null | grep -cE 'Suppressed [0-9]+ messages from .*emqx' || true)
   printf '%s' "${n:-0}"
 }
-count() { # count <label> [since]
+count() { # count <label> [since] [container log capture]
   py count --label "$1" --dir "$PRIV" --out "$RES/counts.jsonl" --since "${2:-0}" --suppressed "$(journald_suppressed)" \
-    --status "$STATUS"
+    --status "$STATUS" ${3:+--container-log "$3"}
 }
 expect() { py expect --file "$RES/counts.jsonl" "$@"; } # expect --label L --key K --op OP --value N
 # gate_idle <label>: in that count the start gate neither opened the listeners nor failed
@@ -781,9 +800,10 @@ phase_gate_fails() {
 # stop-while-activating: a stop that arrives while emqx.service is still activating, its ExecStartPost= running (here a
 # drop-in sleeps 40 s before the start gate, so that the stop lands there for sure; the start gate's own wait is the
 # same state). systemd skips ExecStop= then (the unit's listener stop and Quadlet's podman rm) and goes straight to
-# SIGTERM (KillMode=mixed: the start-post process and conmon, which does not stop EMQX), SIGKILL after
-# TimeoutStopSec=60, then Quadlet's ExecStopPost= podman rm. The MQTT listeners are still closed: no login that must
-# fail is accepted, no password reaches the journal. Recorded: how long the stop took, the unit's state afterwards.
+# SIGTERM (KillMode=mixed: to the start-post process and to conmon, which passes it on to EMQX; SIGKILL only after
+# TimeoutStopSec=60), then Quadlet's ExecStopPost= podman rm once conmon has ended. The MQTT listeners are still closed:
+# no login that must fail is accepted, no password reaches the journal. Recorded: how long the stop took, the unit's
+# state afterwards. (A stop after the gate's open is phase stop-after-open.)
 phase_stop_while_activating() {
   local tr t0 t1 rc=0 acc0 st='' i took after
   say 'a stop while emqx.service is still activating (a drop-in holds it in ExecStartPost= before the start gate)'
@@ -845,6 +865,157 @@ phase_stop_while_activating() {
   check stop-while-activating 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
   check stop-while-activating 'the retained message is intact' retained_intact
   gate stop-while-activating
+}
+
+# gate_opens_since <epoch>: how often the start gate said since that second that it opened the MQTT listeners
+gate_opens_since() {
+  journalctl --user -u emqx.service --since "@${1%.*}" -o cat --no-pager 2>/dev/null | grep -cF "$GATE_OPENED_TEXT" || true
+}
+# use_gate <before|fixed>: the start gate of the variant where install.sh installs it (the unit runs it from there at
+# its next start): before = the gate of GATE_BEFORE_HOOK (no SIGTERM hook), fixed = this checkout's
+use_gate() {
+  case $1 in
+    before)
+      git -C "$FROM" cat-file -e "$GATE_BEFORE_HOOK^{commit}" 2>/dev/null ||
+        git -C "$FROM" fetch --quiet origin "$GATE_BEFORE_HOOK"
+      git -C "$FROM" show "$GATE_BEFORE_HOOK:config/listener-gate.sh" >"$GATE_FILE" ;;
+    fixed) cat "$REPO/config/listener-gate.sh" >"$GATE_FILE" ;;
+    *) echo "use_gate: unknown variant $1" >&2; return 2 ;;
+  esac
+}
+# gate_is <before|fixed>: the installed start gate is the one of the variant
+gate_is() {
+  local n
+  n=$(grep -cF 'sys:install(erl_signal_server' "$GATE_FILE" || true)
+  echo "lines of the installed gate that install the SIGTERM hook: $n"
+  case $1 in
+    before) [[ $n == 0 ]] && git -C "$FROM" show "$GATE_BEFORE_HOOK:config/listener-gate.sh" | cmp -s - "$GATE_FILE" ;;
+    fixed) [[ $n == 1 ]] && cmp -s "$REPO/config/listener-gate.sh" "$GATE_FILE" ;;
+    *) return 2 ;;
+  esac
+}
+window() { py window --counts "$RES/counts.jsonl" --timing "$RES/stop-after-open.jsonl" "$@"; }
+
+# one_stop_after_open <variant> <offset> <label>: start emqx.service (the drop-in holds it in ExecStartPost= after
+# the gate), capture the new container's own log while it runs (podman logs -f), wait until the gate says that it
+# opened the MQTT listeners, wait <offset> s, stop the unit (still activating), then count that stop: the journal
+# since the start and the captured log (in-process, counts only; the capture is deleted)
+one_stop_after_open() {
+  local variant=$1 off=$2 label=$3 t0 n0 tseen='' tstop t1 st rc=0 after id pid='' gone i
+  local cap=$PRIV/stop-after-open-$label.log
+  systemctl --user reset-failed emqx.service >/dev/null 2>&1 || true
+  t0=$(now)
+  n0=$(gate_opens_since "$t0")
+  : >"$cap"
+  systemctl --user start --no-block emqx.service
+  for i in $(seq 1 1200); do
+    if [[ -z $pid ]]; then
+      # the new broker container, once it runs (the stop before removed the old one)
+      id=$(podman container inspect --format '{{if .State.Running}}{{.Id}}{{end}}' woow-emqx 2>/dev/null || true)
+      if [[ -n $id ]]; then
+        timeout 300 podman logs -f "$id" >"$cap" 2>&1 </dev/null &
+        pid=$!
+      fi
+    fi
+    if (($(gate_opens_since "$t0") > n0)); then tseen=$(now); break; fi
+    sleep 0.1
+  done
+  [[ -n $tseen ]] || echo "$label: the gate did not say within 120 s that it opened the listeners"
+  sleep "$off"
+  st=$(unit_state)
+  tstop=$(now)
+  timeout 120 systemctl --user stop emqx.service >/dev/null 2>&1 || rc=$?
+  t1=$(now)
+  after="$(unit_state), result $(systemctl --user show -p Result --value emqx.service)"
+  # the capture ends with the container; bounded
+  if [[ -n $pid ]]; then
+    for i in $(seq 1 150); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if podman container exists woow-emqx; then gone=0; else gone=1; fi
+  sleep 1
+  count "stop-after-open-$label" "$t0" "$cap" >/dev/null
+  rm -f "$cap"
+  printf '{"label": "%s", "variant": "%s", "offset_s": %s, "t0": %s, "t_seen": %s, "t_stop": %s, "t_end": %s, "state_at_stop": "%s", "rc": %s, "state_after": "%s", "container_gone": %s}\n' \
+    "$label" "$variant" "$off" "$t0" "${tseen:-null}" "$tstop" "$t1" "$st" "$rc" "$after" "$gone" >>"$RES/stop-after-open.jsonl"
+  printf '%s: stop %s s after the open was seen; unit %s then; the stop took %s s (rc %s, then %s)\n' "$label" "$off" \
+    "$st" "$(elapsed "$tstop" "$t1")" "$rc" "$after"
+}
+
+# stop-after-open <before|fixed>: stops in the moment between the start gate's open of the MQTT listeners and systemd
+# marking emqx.service active. systemd skips ExecStop= in that moment (the unit is still activating), so EMQX gets
+# SIGTERM with its listeners open, as every stop did before the unit's listener stop. A drop-in adds
+# ExecStartPost=/usr/bin/sleep after the gate, so that the moment lasts long enough to stop in it at chosen points:
+# 0, 0.5, 1, 2 and 4 s after the gate's line was seen, twice each, while the clients (the package user's generated
+# password, a wrong password, no credentials) keep connecting. before: the gate of GATE_BEFORE_HOOK, which has no
+# SIGTERM hook: password copies must appear (the defect). fixed: this checkout's gate: no copy in the journal or in
+# the container's own log, no crash line, no accepted login that must fail, and its SIGTERM hook stopped the listeners
+# at every stop. Then the drop-in goes, this checkout's gate is back, and a start opens through it.
+phase_stop_after_open() {
+  local variant=${1:?usage: stop-after-open <before|fixed>} ph off rep n=0 t0 rc=0 acc0 gw
+  ph=stop-after-open-$variant
+  say "stops right after the start gate opened the MQTT listeners, before emqx.service is active ($variant)"
+  systemctl --user stop emqx-entrance.service emqx.service >/dev/null 2>&1 || true
+  systemctl --user reset-failed emqx.service >/dev/null 2>&1 || true
+  use_gate "$variant"
+  check "$ph" "the installed start gate is the $variant one" gate_is "$variant"
+  mkdir -p "$(dirname "$OPEN_DROPIN")"
+  printf '[Service]\nExecStartPost=/usr/bin/sleep %s\n' "$STOP_AFTER_OPEN_HOLD" >"$OPEN_DROPIN"
+  systemctl --user daemon-reload
+  check "$ph" 'the unit runs the gate, then the drop-in'"'"'s sleep, in ExecStartPost=' bash -c \
+    "systemctl --user show -p ExecStartPost --value emqx.service | tee /dev/stderr | tr ';' '\n' | grep -F 'argv[]=' | grep -n . | tr '\n' ' ' | grep -E '1:.*listener-gate\.sh.*2:.*sleep $STOP_AFTER_OPEN_HOLD'"
+  py rec --res "$RES" --phase info --name "$ph: the generated unit: KillMode=$(systemctl --user show -p KillMode --value emqx.service), TimeoutStopSec=$(systemctl --user show -p TimeoutStopUSec --value emqx.service), ExecStop= runs $(systemctl --user show -p ExecStop --value emqx.service | grep -o 'path=[^ ;]*' | tr '\n' ' '), ExecStopPost= runs $(systemctl --user show -p ExecStopPost --value emqx.service | grep -o 'path=[^ ;]*' | tr '\n' ' ')" --rc 0
+  for off in $STOP_AFTER_OPEN_OFFSETS; do
+    for rep in $(seq 1 "$STOP_AFTER_OPEN_REPS"); do
+      n=$((n + 1))
+      one_stop_after_open "$variant" "$off" "$variant-$n"
+      echo "  (stop $rep of $STOP_AFTER_OPEN_REPS at $off s)"
+    done
+  done
+  rm -f "$OPEN_DROPIN"
+  systemctl --user daemon-reload
+  window --variant "$variant" || true
+  check "$ph" "every stop came while the unit was activating (start-post) with the listeners open" \
+    window --variant "$variant" --check in-window
+  check "$ph" 'every stop returned 0 within TimeoutStopSec=60 and removed the container' \
+    window --variant "$variant" --check stopped
+  check "$ph" 'the captured container logs hold EMQX'"'"'s own output (the container log was read)' \
+    window --variant "$variant" --check container-log
+  if [[ $variant == before ]]; then
+    check "$ph" 'without the SIGTERM hook: the MQTT password reached the journal and the container log (the defect)' \
+      window --variant before --check reproduced
+    check "$ph" 'without the SIGTERM hook: no hook line' window --variant before --check hook-none
+  else
+    check "$ph" 'with the SIGTERM hook: no password, no crash line, no login that must fail accepted, in the journal or the container log' \
+      window --variant fixed --check clean
+    check "$ph" 'with the SIGTERM hook: it stopped the listeners before the broker'"'"'s shutdown at every stop' \
+      window --variant fixed --check hook-each
+    gw=$(python3 - "$RES/counts.jsonl" <<'PY2'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1]) if json.loads(line)['label'] == 'since-fix']
+c = rows[-1] if rows else {}
+print(f"{c.get('gate_windows')} starts through the gate since this branch acted: median {c.get('gate_window_s_median')} s, "
+      f"max {c.get('gate_window_s_max')} s")
+PY2
+)
+    py rec --res "$RES" --phase info --name "the moment between the gate's open and systemd's Started, without a drop-in: $gw" --rc 0
+  fi
+  say 'without the drop-in, with this checkout'"'"'s gate: a start opens through it'
+  use_gate fixed
+  systemctl --user reset-failed emqx.service >/dev/null 2>&1 || true
+  t0=$(now)
+  acc0=$(accepted_now)
+  timeout 300 systemctl --user start emqx.service emqx-entrance.service || rc=$?
+  check "$ph" "without the drop-in: systemctl --user start succeeded ($(elapsed "$t0" "$(now)") s)" test "$rc" = 0
+  check "$ph" 'the broker is healthy' wait_healthy 120
+  check "$ph" 'all 8 package clients log in again' wait_clients_back "$t0" 90
+  sleep 2
+  count "$ph-recovered" "$t0" >/dev/null
+  check "$ph" 'the start gate opened the listeners' expect --label "$ph-recovered" --key gate_opens --op eq --value 1
+  check "$ph" 'no login with a wrong password or without credentials accepted' accepted_since "$acc0"
+  check "$ph" 'the retained message is intact' retained_intact
+  gate "$ph"
 }
 
 # uninstall-unit: uninstall.sh of this checkout while the package broker runs under emqx.service and the clients
@@ -1018,6 +1189,7 @@ main() {
     settings-apply) phase_settings_apply ;;
     gate-fails) phase_gate_fails ;;
     stop-while-activating) phase_stop_while_activating ;;
+    stop-after-open) phase_stop_after_open "$@" ;;
     uninstall-unit) phase_uninstall_unit ;;
     uninstall-foreign) phase_uninstall_foreign ;;
     baseline-upgrade) phase_baseline_upgrade ;;

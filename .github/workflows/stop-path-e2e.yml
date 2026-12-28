@@ -175,6 +175,12 @@ jobs:
       - name: A stop while emqx.service is still activating (systemd skips ExecStop=)
         timeout-minutes: 12
         run: tests/stop-path-e2e.sh stop-while-activating
+      - name: Stops right after the start gate opened the listeners, before the unit is active (the gate before its SIGTERM hook)
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh stop-after-open before
+      - name: The same stops with this branch's start gate (its SIGTERM hook stops the listeners first)
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh stop-after-open fixed
       - name: uninstall.sh of this branch (the package broker under its unit)
         timeout-minutes: 10
         run: tests/stop-path-e2e.sh uninstall-unit

@@ -580,6 +580,140 @@ class CountTest(unittest.TestCase):
         self.assertFalse(e2e.is_listener_stop_result("[{'tcp:default',{error,timeout}}]"))
 
 
+class GateWindowTest(unittest.TestCase):
+    """The moment between the start gate's open and the unit's 'Started', the SIGTERM hook's lines, the capture of a
+    container log, and the stops right after the open (phase stop-after-open)."""
+    PW = 'Z1xC2vB3nM4aS5dF6gH7jK8lQ9wE0rT1'
+
+    def journal(self):
+        started = e2e.MSG_STARTED
+        lines = [
+            entry(100, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            entry(101, 'Listener http:dashboard on :18083 started.'),
+            entry(102, 'EMQX 5.8.9 is running now!'),
+            entry(103.0, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(103.1, 'Listener ssl:default on 0.0.0.0:8883 started.'),
+            entry(103.4, e2e.GATE_OPENED + ' of woow-emqx 3 s after the start: tcp:default ssl:default'),
+            entry(103.65, 'Started emqx.service - Woow EMQX MQTT broker.', started),
+            # a start that a stop ends while the unit still activates, after the open (the SIGTERM hook speaks)
+            entry(200, 'Starting emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STARTING),
+            entry(202, 'EMQX 5.8.9 is running now!'),
+            entry(203, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(203.2, e2e.GATE_OPENED + ' of woow-emqx 3 s after the start: tcp:default'),
+            entry(205, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
+            entry(205.01, e2e.HOOK_STOPPED + " before the broker's own shutdown: {stopped,[{'tcp:default',ok}]}"),
+            entry(207, 'Stopped emqx.service - Woow EMQX MQTT broker.', e2e.MSG_STOPPED),
+            # a start of a unit without the gate: listeners before 'is running now!', no gate window
+            entry(300, 'Starting emqx.service - Woow EMQX MQTT broker...'),
+            entry(301, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(301.3, 'EMQX 5.8.9 is running now!'),
+            entry(301.5, 'Started emqx.service - Woow EMQX MQTT broker.'),
+            # a reopen while the broker is up and the unit active (app_listeners_back), then a stop: no window either
+            entry(400, 'Listener tcp:default on 0.0.0.0:1883 started.'),
+            entry(410, 'Stopping emqx.service - Woow EMQX MQTT broker...', e2e.MSG_STOPPING),
+        ]
+        return e2e.parse_journal('\n'.join(lines))
+
+    def test_gate_windows(self):
+        windows, stopped = e2e.gate_windows(self.journal())
+        self.assertEqual(windows, [0.65])
+        self.assertEqual(stopped, 1)
+        res = e2e.count(self.journal(), [], {})
+        self.assertEqual((res['gate_windows'], res['gate_window_s_median'], res['gate_window_s_max'],
+                          res['gate_opens_then_stopped']), (1, 0.65, 0.65, 1))
+        self.assertEqual(res['hook_stops'], 1)
+        self.assertEqual(res['hook_after_stopping_s_max'], 0.01)
+        self.assertEqual(res['first_mqtt_listener_us'], 103000000)
+        later = e2e.count(self.journal(), [], {}, since_us=int(150 * 1e6))
+        self.assertEqual((later['gate_windows'], later['gate_opens_then_stopped'], later['first_mqtt_listener_us']),
+                         (0, 1, 203000000))
+
+    def test_count_reads_a_container_log_capture(self):
+        with tempfile.TemporaryDirectory() as d:
+            priv = Path(d) / 'private'
+            priv.mkdir()
+            e2e.write_private(priv / 'mqtt-password', self.PW)
+            cap = Path(d) / 'cap.log'
+            cap.write_text('EMQX 5.8.9 is running now!\n'
+                           f'[error] failed_call: {{emqx_authn_chains,authenticate,[#{{password => <<"{self.PW}">>}}]}}\n'
+                           + e2e.HOOK_STOPPED + ' before the broker\'s own shutdown: {stopped,[]}\n')
+            out = Path(d) / 'counts.jsonl'
+            calls = []
+            real_run = e2e.subprocess.run
+
+            def fake_run(cmd, **kw):
+                calls.append(cmd[:2])
+                if cmd[:2] == ['journalctl', '--user']:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+                raise AssertionError(f'unexpected command {cmd}')
+            e2e.subprocess.run = fake_run
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as printed:
+                    e2e.main(['count', '--label', 'L', '--dir', str(priv), '--out', str(out), '--container-log', str(cap)])
+            finally:
+                e2e.subprocess.run = real_run
+            row = json.loads(out.read_text())
+            self.assertEqual((row['container_log_mqtt-password'], row['container_log_running_now'],
+                              row['container_log_hook_stops'], row['container_log_lines']), (1, 1, 1, 3))
+            self.assertNotIn(['podman', 'logs'], calls)  # the capture, not the current container
+            self.assertNotIn(self.PW, printed.getvalue())
+
+    def rows(self, d, fixed_leak=0, hook=1, state='activating/start-post', opened=True, rc=0, gone=1):
+        counts, timing = Path(d) / 'counts.jsonl', Path(d) / 'timing.jsonl'
+        c, t = [], []
+        for i, (variant, leak, hooks) in enumerate((('before', 3, 0), ('before', 0, 0), ('fixed', fixed_leak, hook))):
+            label = f'{variant}-{i}'
+            c.append({'label': 'stop-after-open-' + label, 'journal_mqtt-password': leak,
+                      'container_log_mqtt-password': leak, 'authn_crash_lines': leak, 'probe_accepted_total': 0,
+                      'hook_stops': hooks, 'gate_opens': 1, 'container_log_running_now': 1,
+                      'first_mqtt_listener_us': int((1000 + i * 100) * 1e6) if opened else None})
+            t.append({'label': label, 'variant': variant, 'offset_s': 0.5, 't0': 995 + i * 100,
+                      't_seen': 1000.4 + i * 100, 't_stop': 1001 + i * 100, 't_end': 1002.75 + i * 100,
+                      'state_at_stop': state, 'rc': rc, 'state_after': 'failed/failed, result signal',
+                      'container_gone': gone})
+        counts.write_text(''.join(json.dumps(r) + '\n' for r in c))
+        timing.write_text(''.join(json.dumps(r) + '\n' for r in t))
+        return str(counts), str(timing)
+
+    def window(self, counts, timing, variant, check):
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(io.StringIO()) as out:
+            e2e.main(['window', '--counts', counts, '--timing', timing, '--variant', variant, '--check', check])
+        return cm.exception.code, out.getvalue()
+
+    def test_window_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            counts, timing = self.rows(d)
+            rows = e2e.window_rows(e2e.load_jsonl(counts), e2e.load_jsonl(timing), 'before')
+            self.assertEqual([r['label'] for r in rows], ['before-0', 'before-1'])
+            self.assertEqual((rows[0]['stop_after_open_s'], rows[0]['stop_s'], rows[0]['in_window']), (1.0, 1.75, 1))
+
+    def test_window_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            counts, timing = self.rows(d)
+            for variant, check, code in (('before', 'reproduced', 0), ('before', 'hook-none', 0),
+                                         ('before', 'in-window', 0), ('before', 'stopped', 0),
+                                         ('before', 'container-log', 0), ('fixed', 'clean', 0),
+                                         ('fixed', 'hook-each', 0), ('fixed', 'reproduced', 1),
+                                         ('before', 'clean', 1), ('before', 'hook-each', 1), ('nothing', 'clean', 1)):
+                self.assertEqual(self.window(counts, timing, variant, check)[0], code, (variant, check))
+            code, out = self.window(counts, timing, 'before', 'reproduced')
+            self.assertIn('3 journal entries and 3 container log lines with the MQTT password; the journal had them in 1 of 2 stops', out)
+
+    def test_window_checks_fail_on_what_they_guard(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.window(*self.rows(d, fixed_leak=1), 'fixed', 'clean')[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.window(*self.rows(d, hook=0), 'fixed', 'hook-each')[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.window(*self.rows(d, state='active/running'), 'fixed', 'in-window')[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.window(*self.rows(d, opened=False), 'fixed', 'in-window')[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.window(*self.rows(d, rc=1), 'fixed', 'stopped')[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.window(*self.rows(d, gone=0), 'fixed', 'stopped')[0], 1)
+
+
 class RecordTest(unittest.TestCase):
     def test_rec_scrubs_and_gate_fails(self):
         with tempfile.TemporaryDirectory() as d:
