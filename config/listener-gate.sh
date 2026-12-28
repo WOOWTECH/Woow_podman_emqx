@@ -28,16 +28,25 @@
 # emqx.service then fails visibly, and Restart=always starts the broker again: it never runs with its listeners closed
 # behind a successful start, and never opens them before authentication and authorization.
 #
-# A stop or restart that arrives while this gate runs (emqx.service is still "activating") skips ExecStop= as well,
-# the unit's listener stop and Quadlet's podman rm (systemd runs ExecStop= only for a service that finished starting):
-# systemd sends SIGTERM to this script and to conmon, and Quadlet's ExecStopPost= (podman rm -f) stops the broker
-# (EMQX's own shutdown, SIGKILL after 30 s) and removes it; the unit then ends "failed" (result signal). The e2e run
-# measured such a stop of a booted broker at about 2 s. The MQTT listeners are still closed then (this script opens
-# them as its last step), so no client can log in while that shutdown runs. Only a stop that lands in the moment
-# around the open (a call of this script already under way that opens them, or the open before systemd marks the unit
-# active, together about a second) shuts EMQX down with the listeners open and without the listener stop, as every
-# stop did before that stop existed. This script ends at once on the SIGTERM (no trap: a trap would wait for the call
-# under way, which can still open the listeners).
+# A stop or restart that arrives while emqx.service is still "activating" (this gate runs, or it has opened the
+# listeners and systemd has not marked the unit active yet) skips ExecStop= as well, the unit's listener stop and
+# Quadlet's podman rm (systemd runs ExecStop= only for a service that finished starting). systemd sends SIGTERM to this
+# script and to conmon (KillMode=mixed), conmon passes it on to EMQX, which shuts down, and Quadlet's ExecStopPost=
+# (podman rm -f) removes the container once conmon has ended; the unit then ends "failed" (result signal). Before the
+# open the MQTT listeners are closed, so no client can log in while that shutdown runs. After the open they are not:
+# EMQX 5.8.9 stops its applications first and its listeners last, and a client that logs in between gets its password
+# logged (the e2e phase stop-after-open reproduces it with this gate's previous version). So before the call opens the
+# listeners it installs a debug function (sys:install/3) in erl_signal_server, the broker process that receives the
+# SIGTERM. It runs before EMQX's own handler starts the shutdown, waits until an open of this gate that is under way has
+# ended, stops every listener that runs (the unit's ExecStop= call, made inside the broker, at most 10 s), says so in
+# the journal ("listener-gate: SIGTERM ...") and removes itself; it changes nothing at a stop that comes after the
+# unit's listener stop. A listener stop in ExecStopPost= would come too late: systemd runs it only after conmon has
+# ended, that is after EMQX has shut down. erl_signal_server takes no install while it runs EMQX's own SIGTERM handler,
+# and that handler returns only after EMQX's application stop (emqx_machine_boot:stop_apps/0) has run, which stops the
+# emqx application and with it the hooks table that the readiness check reads. So after a SIGTERM that came first the
+# install waits until then (at most 5 s: then it fails and the call opens nothing), and the call checks readiness once
+# more after the install: a broker whose applications were stopped is not opened. This script ends at once on the
+# SIGTERM (no trap: a trap would wait for the call under way, which the debug function covers).
 #
 # The broker's answer is read from emqx eval's standard output only, from the line where the answer starts: lines
 # printed before it (warnings) are skipped, and podman's and nodetool's standard error never reaches the parser (it is
@@ -60,9 +69,12 @@ STOP_EVAL='[{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <
 # opens, well within the attempt's own limit. Never raises; the answer is one of
 #   {woow_gate,open,Ids}  {woow_gate,waiting,Why}  {woow_gate,ungated,What}  {woow_gate,failed,Started,Closed}
 #   {woow_gate,error,Class,Reason}
-# Why: booting | authn | no_authenticator | authz | {unreadable,Class,Reason}. What: the broker's effective
-# boot_modules, or the listeners that ran before the gate opened them. A call that repeats an earlier one of the same
-# broker run (its answer was lost) finds the gate's mark and reports the listeners open again.
+# Why: booting | authn | no_authenticator | authz | opening | {unreadable,Class,Reason} (opening: another call of the
+# gate is opening them right now). What: the broker's effective boot_modules, or the listeners that ran before the gate
+# opened them. A call that repeats an earlier one of the same broker run (its answer was lost) finds the gate's mark and
+# reports the listeners open again. Before the open: the registered name woow_listener_gate_opening marks the call that
+# opens, the SIGTERM hook (StopFirst, see above) goes into erl_signal_server once per broker run, and readiness is
+# checked again.
 read -r -d '' GATE_EVAL <<'ERL'
 try
   Opened = persistent_term:get(woow_listener_gate, false) =:= opened,
@@ -99,6 +111,31 @@ try
              false -> timer:sleep(500), Loop()
            end
          end,
+  StopFirst = fun(armed, {in, {notify, sigterm}}, _) ->
+                    try
+                      Deadline = erlang:monotonic_time(millisecond) + 10000,
+                      Opening = fun OpeningLoop() ->
+                                  case whereis(woow_listener_gate_opening) =/= undefined andalso
+                                       erlang:monotonic_time(millisecond) < Deadline of
+                                    true -> timer:sleep(10), OpeningLoop();
+                                    false -> ok
+                                  end
+                                end,
+                      ok = Opening(),
+                      {Stopper, Ref} = spawn_monitor(fun() -> exit({stopped, [{Id, emqx_listeners:stop_listener(Id)} || {Id, #{running := true}} <- emqx_listeners:list()]}) end),
+                      Stopped = receive
+                                  {'DOWN', Ref, process, Stopper, Down} -> Down
+                                after 10000 -> exit(Stopper, kill), demonitor(Ref, [flush]), timeout
+                                end,
+                      case Stopped of
+                        {stopped, []} -> ok;
+                        _ -> io:format(user, "listener-gate: SIGTERM while the MQTT listeners ran: stopped them before the broker's own shutdown: ~W~n", [Stopped, 30])
+                      end
+                    catch _:_ -> ok
+                    end,
+                    done;
+                 (FunState, _, _) -> FunState
+              end,
   case Opened orelse BootModules =:= {ok, [broker]} of
     false -> {woow_gate, ungated, BootModules};
     true ->
@@ -108,14 +145,28 @@ try
           case Opened orelse Running =:= [] of
             false -> {woow_gate, ungated, Running};
             true ->
-              ok = persistent_term:put(woow_listener_gate, opened),
-              ok = application:unset_env(emqx, boot_modules),
-              Started = try emqx_listeners:start() catch StartClass:StartReason -> {StartClass, StartReason} end,
-              Closed = [Id || {Id, #{enable := true, running := false}} <- emqx_listeners:list(),
-                              not lists:prefix("quic:", atom_to_list(Id))],
-              case {Started, Closed} of
-                {ok, []} -> {woow_gate, open, [Id || {Id, #{running := true}} <- emqx_listeners:list()]};
-                _ -> {woow_gate, failed, Started, Closed}
+              case catch register(woow_listener_gate_opening, self()) of
+                true ->
+                  try
+                    ok = sys:install(erl_signal_server, {woow_listener_gate, StopFirst, armed}, 5000),
+                    Again = try NotReady() catch AgainClass:AgainReason -> {unreadable, AgainClass, AgainReason} end,
+                    case Again of
+                      ready ->
+                        ok = persistent_term:put(woow_listener_gate, opened),
+                        ok = application:unset_env(emqx, boot_modules),
+                        Started = try emqx_listeners:start() catch StartClass:StartReason -> {StartClass, StartReason} end,
+                        Closed = [Id || {Id, #{enable := true, running := false}} <- emqx_listeners:list(),
+                                        not lists:prefix("quic:", atom_to_list(Id))],
+                        case {Started, Closed} of
+                          {ok, []} -> {woow_gate, open, [Id || {Id, #{running := true}} <- emqx_listeners:list()]};
+                          _ -> {woow_gate, failed, Started, Closed}
+                        end;
+                      _ -> {woow_gate, waiting, Again}
+                    end
+                  after
+                    catch unregister(woow_listener_gate_opening)
+                  end;
+                _ -> {woow_gate, waiting, opening}
               end
           end;
         Why -> {woow_gate, waiting, Why}
@@ -197,6 +248,7 @@ while :; do
     "0:{woow_gate,waiting,booting}"*) last='the broker'"'"'s applications are still starting' ;;
     "0:{woow_gate,waiting,authn}"*) last='authentication is not in place yet' ;;
     "0:{woow_gate,waiting,authz}"*) last='authorization is not in place yet' ;;
+    "0:{woow_gate,waiting,opening}"*) last='an earlier call of the gate is still opening the listeners' ;;
     "0:{woow_gate,waiting,no_authenticator}"*)
       last='no MQTT authenticator is configured: EMQX would let every client in, so the listeners stay closed until one is added'
       [[ $told == no_authenticator ]] || say "$last (for example on the dashboard: Access Control, Authentication)"

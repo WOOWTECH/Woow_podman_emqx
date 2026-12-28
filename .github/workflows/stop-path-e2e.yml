@@ -17,17 +17,37 @@ name: Stop path under load (e2e)
 #             login that must fail; all 8 clients, the dashboard login, the healthcheck and the retained message come
 #             back; no password in the journal from the first act of this branch on. Then a start gate that cannot
 #             open the listeners in time (the start fails visibly), a stop while the unit is still activating
-#             (systemd skips ExecStop=; how long it takes is recorded), uninstall.sh of this branch: of the package
-#             broker (listeners stopped first), and with a container named woow-emqx that no unit runs (its listeners
-#             stay open).
+#             (systemd skips ExecStop=; how long it takes is recorded), stops right after the start gate opened the
+#             listeners and before the unit is active, 10 with the gate before its SIGTERM hook (c00b752: the password
+#             must reach the journal and the container log) and 10 with this branch's gate (no copy; the hook stopped
+#             the listeners every time), uninstall.sh of this branch: of the package broker (listeners stopped first),
+#             and with a container named woow-emqx that no unit runs (its listeners stay open).
 # Public sources only (this repository, images pinned by digest); throwaway generated credentials, masked line by
 # line before use; the artifact holds counts, check results and script logs (scrubbed), never a journal.
-# The push filter names this pull request's branch only (the start gate, stacked on pull request #21). When the
-# branch is merged, change it: merged into pull request #21's branch, back to [fix/no-password-in-logs-20261228];
-# merged into main, to main with a paths filter, or keep workflow_dispatch alone. Elsewhere this filter never matches.
+# It runs for pull requests to main and pushes to main that change what it tests (the units, the scripts, the gate
+# and the configuration that install.sh installs, the smoke test that install.sh and upgrade.sh run, this workflow and
+# its harness), and by hand (workflow_dispatch). The fixed jobs run two at a time.
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'quadlet/**'
+      - 'scripts/**'
+      - 'config/**'
+      - 'tests/smoke.sh'
+      - 'tests/stop-path-e2e.sh'
+      - 'tests/stop_path_e2e.py'
+      - '.github/workflows/stop-path-e2e.yml'
   push:
-    branches: [fix/start-gate-20261228]
+    branches: [main]
+    paths:
+      - 'quadlet/**'
+      - 'scripts/**'
+      - 'config/**'
+      - 'tests/smoke.sh'
+      - 'tests/stop-path-e2e.sh'
+      - 'tests/stop_path_e2e.py'
+      - '.github/workflows/stop-path-e2e.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -90,9 +110,11 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
-          # the head of pull request #21: the listener stop, no start gate (no password lines, so no A8 step)
+          # the head of pull request #21 (in main since f5e3fac): the listener stop, no start gate (no password lines,
+          # so no A8 step)
           - name: PR 21 head 8cda02b
             from: 8cda02b79562682a1671efaed253ec197eb6e069
             slug: pr21-8cda02b
@@ -175,6 +197,12 @@ jobs:
       - name: A stop while emqx.service is still activating (systemd skips ExecStop=)
         timeout-minutes: 12
         run: tests/stop-path-e2e.sh stop-while-activating
+      - name: Stops right after the start gate opened the listeners, before the unit is active (the gate before its SIGTERM hook)
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh stop-after-open before
+      - name: The same stops with this branch's start gate (its SIGTERM hook stops the listeners first)
+        timeout-minutes: 20
+        run: tests/stop-path-e2e.sh stop-after-open fixed
       - name: uninstall.sh of this branch (the package broker under its unit)
         timeout-minutes: 10
         run: tests/stop-path-e2e.sh uninstall-unit

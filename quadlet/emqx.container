@@ -92,12 +92,15 @@ ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ng
 # that runs, then the broker container (podman stop), and fails, so that this start fails visibly and Restart=always
 # starts the broker again. A start or restart by systemctl, install.sh, upgrade.sh or the settings page returns once
 # the listeners are open.
-# A stop or restart that arrives while this runs (the unit is still "activating") skips ExecStop= below, Quadlet's
-# podman rm included: systemd runs ExecStop= only for a service that finished starting. It sends SIGTERM to the gate
-# and to conmon, Quadlet's ExecStopPost= (podman rm -f) stops the broker (EMQX's own shutdown) and removes it, and the
-# unit ends "failed" (result signal); about 2 s for a booted broker in the e2e run. The MQTT listeners are still
-# closed then, as the gate opens them as its last step: no client can log in during that shutdown. A stop that lands
-# within about a second of the open shuts EMQX down with them open, without the listener stop below.
+# A stop or restart that arrives while the unit is still "activating" (the gate runs, or it has opened the listeners
+# and systemd has not marked the unit active yet) skips ExecStop= below, Quadlet's podman rm included: systemd runs
+# ExecStop= only for a service that finished starting. It sends SIGTERM to the gate and to conmon (KillMode=mixed),
+# conmon passes it on to EMQX, EMQX shuts down, Quadlet's ExecStopPost= (podman rm -f) removes the container once
+# conmon has ended, and the unit ends "failed" (result signal): 1.5 to 1.9 s for a booted broker in e2e run
+# 52188654934. While the gate waits, the MQTT listeners are closed. Before it opens them, the gate installs a SIGTERM
+# hook in the broker that stops them first ("listener-gate: SIGTERM ..." in the journal), so that EMQX never shuts down
+# with them open, also in the moment before the unit is active. A listener stop in ExecStopPost= would come too late:
+# it runs only after conmon has ended, that is after EMQX's shutdown.
 ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh
 # Stop the MQTT listeners before the broker shuts down, so that no client can log in while it stops.
 # EMQX 5.8.9 closes its listeners last, after the applications behind them: a client that connects

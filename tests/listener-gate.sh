@@ -48,6 +48,7 @@ gate_eval() { sed -n "/<<'ERL'\$/,/^ERL\$/p" "$GATE" | sed '1d;$d'; }
 #   booting    {woow_gate,waiting,booting}  waiting  {woow_gate,waiting,authn}
 #   noauth     {woow_gate,waiting,no_authenticator}
 #   unreadable {woow_gate,waiting,{unreadable,error,badarg}}
+#   opening    {woow_gate,waiting,opening} (another call of the gate is opening the listeners)
 #   open       {woow_gate,open,[...]} on three lines, as ~p prints it
 #   warn-open  a warning line, then the same answer
 #   failed     a listener did not start     error    the call raised
@@ -92,6 +93,7 @@ case ${1:-} in
       waiting) echo '{woow_gate,waiting,authn}' ;;
       noauth) echo '{woow_gate,waiting,no_authenticator}' ;;
       unreadable) echo '{woow_gate,waiting,{unreadable,error,badarg}}' ;;
+      opening) echo '{woow_gate,waiting,opening}' ;;
       open) open_answer ;;
       warn-open) echo 'warning: the stand-in prints a line before the answer'; open_answer ;;
       failed) printf '%s\n' '{woow_gate,failed,' \
@@ -281,6 +283,22 @@ t_a_state_that_cannot_be_read_is_waited_for_and_named() {
   has "$OUT" "were not opened within 3 s (the gate cannot read the broker's state yet: {woow_gate,waiting,{unreadable,error,badarg}})"
 }
 
+# An earlier call of the gate that is still opening the listeners (its answer was lost, it still runs inside the
+# broker) is waited for: the next call opens, and at the bound the reason says so.
+t_an_open_under_way_is_waited_for_and_named() {
+  export STUB_SEQ='opening open'
+  OUT=$(gate)
+  has "$OUT" 'rc=0'
+  has "$OUT" 'opened the MQTT listeners of woow-emqx'
+  [[ $(gate_calls) == 2 && $(stop_calls) == 0 ]] || die_t "calls:"$'\n'"$(cat "$STUB_CALLS")"
+  : >"$STUB_CALLS"
+  rm -f "$STUB_CALLS.n" "$STUB_CALLS.stopped"
+  export STUB_SEQ=opening WOOW_EMQX_GATE_SECONDS=3
+  OUT=$(gate)
+  has "$OUT" 'rc=1'
+  has "$OUT" 'were not opened within 3 s (an earlier call of the gate is still opening the listeners)'
+}
+
 # A call that hangs is given up after the attempt bound (WOOW_EMQX_GATE_ATTEMPT_SECONDS), and the next one opens.
 t_a_hanging_call_is_given_up_and_the_next_one_opens() {
   export STUB_SEQ='hang open' WOOW_EMQX_GATE_ATTEMPT_SECONDS=2
@@ -314,11 +332,12 @@ t_a_container_that_stops_fails_the_start_at_once() {
 # The call: readiness first (every application started, emqx_machine last; authentication with its authenticate hook
 # and without its deny hook, as 5.8.9 removes the deny hook before it adds the authenticate hook; authorization with
 # its authorize hook and without its deny hook), then the broker's effective boot setting (not the command line) and no
-# listener running yet, the gate's mark, boot_modules back to EMQX's default, emqx_listeners:start/0 (EMQX's own boot
-# call), then the check that no enabled listener stays closed. It never raises (one try around everything). Its
-# listener stop is the unit's.
+# listener running yet, the name that marks the call that opens, the SIGTERM hook in erl_signal_server, readiness once
+# more, the gate's mark, boot_modules back to EMQX's default, emqx_listeners:start/0 (EMQX's own boot call), then the
+# check that no enabled listener stays closed, and the name given back in every case. It never raises (one try around
+# everything). Its listener stop is the unit's.
 t_the_call_waits_for_auth_then_opens_with_emqx_listeners_start() {
-  local g n_boot n_ready n_running n_mark n_unset n_start n_closed s
+  local g n_boot n_ready n_running n_name n_hook n_again n_mark n_unset n_start n_closed n_back s
   g=$(gate_eval)
   [[ -n $g ]] || die_t "config/listener-gate.sh has no quoted ERL heredoc"
   for s in 'BootModules = application:get_env(emqx, boot_modules)' 'Opened orelse BootModules =:= {ok, [broker]}' \
@@ -327,6 +346,10 @@ t_the_call_waits_for_auth_then_opens_with_emqx_listeners_start() {
     'true when not AuthnHook ->' 'false -> no_authenticator' \
     'Has(emqx_authz, authorize, Authz) andalso not Has(emqx_authz, authorize_deny, Authz)' \
     'Running = [Id || {Id, #{running := true}} <- emqx_listeners:list()]' 'Opened orelse Running =:= []' \
+    'case catch register(woow_listener_gate_opening, self()) of' \
+    'ok = sys:install(erl_signal_server, {woow_listener_gate, StopFirst, armed}, 5000)' \
+    'Again = try NotReady() catch AgainClass:AgainReason -> {unreadable, AgainClass, AgainReason} end' \
+    'catch unregister(woow_listener_gate_opening)' '_ -> {woow_gate, waiting, opening}' \
     'ok = persistent_term:put(woow_listener_gate, opened)' \
     'ok = application:unset_env(emqx, boot_modules)' 'emqx_listeners:start()' \
     '#{enable := true, running := false}' 'catch Class:Reason -> {woow_gate, error, Class, Reason}'; do
@@ -338,16 +361,51 @@ t_the_call_waits_for_auth_then_opens_with_emqx_listeners_start() {
   n_boot=$(grep -nF 'Opened orelse BootModules =:= {ok, [broker]}' <<<"$g" | cut -d: -f1)
   n_ready=$(grep -nF 'case Wait() of' <<<"$g" | cut -d: -f1)
   n_running=$(grep -nF 'Opened orelse Running =:= []' <<<"$g" | cut -d: -f1)
+  n_name=$(grep -nF 'register(woow_listener_gate_opening, self())' <<<"$g" | cut -d: -f1)
+  n_hook=$(grep -nF 'sys:install(erl_signal_server,' <<<"$g" | cut -d: -f1)
+  n_again=$(grep -nF 'Again = try NotReady()' <<<"$g" | cut -d: -f1)
   n_mark=$(grep -nF 'persistent_term:put(woow_listener_gate, opened)' <<<"$g" | cut -d: -f1)
   n_unset=$(grep -nF 'application:unset_env(emqx, boot_modules)' <<<"$g" | cut -d: -f1)
   n_start=$(grep -nF 'emqx_listeners:start()' <<<"$g" | cut -d: -f1)
   n_closed=$(grep -nF 'running := false' <<<"$g" | cut -d: -f1)
-  ((n_boot < n_ready && n_ready < n_running && n_running < n_mark && n_mark < n_unset && n_unset < n_start &&
-    n_start < n_closed)) ||
-    die_t "order: boot setting $n_boot, wait $n_ready, running $n_running, mark $n_mark, boot_modules $n_unset, start $n_start, closed check $n_closed"
+  n_back=$(grep -nF 'catch unregister(woow_listener_gate_opening)' <<<"$g" | cut -d: -f1)
+  [[ $(grep -cF 'register(woow_listener_gate_opening, self())' <<<"$g") == 1 && $(grep -cF 'sys:install(' <<<"$g") == 1 ]] ||
+    die_t "the call must take the name and install the hook exactly once each"
+  ((n_boot < n_ready && n_ready < n_running && n_running < n_name && n_name < n_hook && n_hook < n_again &&
+    n_again < n_mark && n_mark < n_unset && n_unset < n_start && n_start < n_closed && n_closed < n_back)) ||
+    die_t "order: boot setting $n_boot, wait $n_ready, running $n_running, name $n_name, hook $n_hook, readiness again $n_again, mark $n_mark, boot_modules $n_unset, start $n_start, closed check $n_closed, name back $n_back"
+  # the name is given back in an after clause, which runs whatever the open did
+  [[ $(sed -n "$((n_back - 1))p" <<<"$g") == *after ]] || die_t "the name is not given back in an after clause"
   # shellcheck disable=SC2016 # literal code
   [[ $(sed -n "s/^STOP_EVAL='\(.*\)'\$/\1/p" "$GATE") == "$(unit_stop_eval)" ]] \
     || die_t "the gate's listener stop is not the unit's ExecStop= call"
+}
+
+# The SIGTERM hook (StopFirst) that the call installs before it opens: it acts only on the SIGTERM notification that
+# erl_signal_server gets (erts sends it {notify, sigterm}), waits for a call that is opening (by its name, bounded),
+# makes the unit's listener stop inside the broker (bounded, in a process of its own), says so on the broker's own
+# output only when a listener ran, never raises (a catch-all; in the broker's OTP 26.2.5, sys drops a debug function
+# that raises an error or exit and erl_signal_server goes on) and removes itself (done); every other event leaves it
+# as it was.
+t_the_sigterm_hook_stops_the_listeners_before_the_broker_shuts_down() {
+  local g stop_call hook
+  g=$(gate_eval)
+  stop_call=$(sed -n "s/^STOP_EVAL='\(.*\)\.'\$/\1/p" "$GATE")
+  [[ -n $stop_call ]] || die_t "no STOP_EVAL in the gate"
+  hook=$(sed -n '/^  StopFirst = fun(armed, {in, {notify, sigterm}}, _) ->$/,/^              end,$/p' <<<"$g")
+  [[ -n $hook ]] || die_t "the call has no StopFirst = fun(armed, {in, {notify, sigterm}}, _) -> ... end"
+  has "$hook" "exit({stopped, $stop_call})" 'the hook (its listener stop is the unit'"'"'s ExecStop= call)'
+  has "$hook" 'spawn_monitor(fun() ->' 'the hook'
+  has "$hook" 'after 10000 -> exit(Stopper, kill), demonitor(Ref, [flush]), timeout' 'the hook (its listener stop is bounded)'
+  has "$hook" 'whereis(woow_listener_gate_opening) =/= undefined andalso' 'the hook (it waits for a call that is opening)'
+  has "$hook" 'Deadline = erlang:monotonic_time(millisecond) + 10000' 'the hook (that wait is bounded)'
+  has "$hook" '{stopped, []} -> ok;' 'the hook (silent when no listener ran)'
+  has "$hook" 'io:format(user, "listener-gate: SIGTERM while the MQTT listeners ran: stopped them before the broker'"'"'s own shutdown: ~W~n", [Stopped, 30])' 'the hook'
+  has "$hook" 'catch _:_ -> ok' 'the hook (it never raises)'
+  has "$hook" '                    done;' 'the hook (it removes itself)'
+  has "$hook" '(FunState, _, _) -> FunState' 'the hook (other events leave it as it was)'
+  # one try around the whole action, done after it
+  [[ $(sed -n '2p' <<<"$hook") == '                    try' ]] || die_t "the hook's action does not start with try:"$'\n'"$hook"
 }
 
 # The unit boots the broker without its listeners and runs the gate after the start, bounded within
